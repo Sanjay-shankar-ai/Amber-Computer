@@ -8,6 +8,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
+from src.auth.tenant import get_current_tenant_context
 from src.chat.answer_enhancer import enhance_answer_with_llm
 from src.chat.budget_monitor import detect_and_record_budget_event, format_budget_reminder_summary
 from src.chat.document_memory import DocumentMemoryService
@@ -196,6 +197,7 @@ class ApprovalSimHandlersMixin:
                 conn.close()
         except Exception:
             pass
+        tenant_ctx = get_current_tenant_context()
         results: list[ApprovalExecutionItem] = []
         for dec in req.decisions:
             ap = self.store.get_approval(dec.approval_id)
@@ -212,6 +214,23 @@ class ApprovalSimHandlersMixin:
                 )
                 continue
 
+            # Workflow & session isolation: block executing approvals belonging to another workflow/session
+            if ap.job_id != sid:
+                results.append(
+                    ApprovalExecutionItem(
+                        approval_id=dec.approval_id,
+                        status="NEEDS_HUMAN_REVIEW",
+                        vendor_id="UNKNOWN",
+                        vendor_name="Workflow mismatch",
+                        confirmation_text=(
+                            f"Blocked approval {dec.approval_id}: belongs to a different workflow ({ap.job_id}) "
+                            "and cannot be executed from this session."
+                        ),
+                        idempotency_key=str(ap.idempotency_key or dec.approval_id),
+                    )
+                )
+                continue
+
             pa = dict(ap.proposed_action or {})
             draft_dict = dict(pa.get("draft") or {})
             material_id = str(pa.get("material_id") or draft_dict.get("material_id") or ap.step_id)
@@ -219,6 +238,40 @@ class ApprovalSimHandlersMixin:
             vendor_name = str(pa.get("vendor_name") or draft_dict.get("vendor_name") or "Vendor")
             to_email = str(pa.get("to_email") or draft_dict.get("to_email") or "").strip()
             idem_key = str(ap.idempotency_key or pa.get("idempotency_key") or dec.approval_id)
+
+            # Prevent re-processing an already-rejected approval
+            if ap.status == "REJECTED" and dec.decision == "send":
+                results.append(
+                    ApprovalExecutionItem(
+                        approval_id=dec.approval_id,
+                        status="REJECTED",
+                        vendor_id=vendor_id,
+                        vendor_name=vendor_name,
+                        to_email=to_email or None,
+                        confirmation_text=f"Approval {dec.approval_id} was already rejected and cannot be sent.",
+                        idempotency_key=idem_key,
+                    )
+                )
+                continue
+
+            # Server-side RBAC check for PO/payment approvals (restricted demo roles cannot execute real PO/payments)
+            if dec.decision == "send" and pa.get("type") == "po_and_payment_approval" and tenant_ctx is not None:
+                if "po:approve" not in tenant_ctx.verified_permissions or tenant_ctx.is_demo_workspace:
+                    results.append(
+                        ApprovalExecutionItem(
+                            approval_id=dec.approval_id,
+                            status="NEEDS_HUMAN_REVIEW",
+                            vendor_id=vendor_id,
+                            vendor_name=vendor_name,
+                            to_email=to_email or None,
+                            confirmation_text=(
+                                f"PO and payment execution for {vendor_name} is restricted for your current "
+                                "demonstration workspace role and remains awaiting authorized approval."
+                            ),
+                            idempotency_key=idem_key,
+                        )
+                    )
+                    continue
 
             if dec.decision == "reject":
                 if ap.status == "PENDING":

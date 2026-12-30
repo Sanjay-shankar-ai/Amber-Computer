@@ -13,7 +13,8 @@ import {
   ShieldCheck,
   TrendingUp,
 } from "lucide-react";
-import { API_BASE } from "@/lib/chat-api";
+import { useApp } from "@/lib/app-context";
+import { API_BASE, getAuthHeaders } from "@/lib/chat-api";
 import { cn } from "@/lib/utils";
 
 interface VendorItem {
@@ -106,6 +107,7 @@ function formatInr(val?: number | null): string {
 }
 
 export default function VendorMailPage() {
+  const { authLoading } = useApp();
   const [data, setData] = useState<MailboxData | null>(null);
   const [loading, setLoading] = useState(true);
   const [selectedBox, setSelectedBox] = useState<string>("ALL_PM");
@@ -134,6 +136,8 @@ export default function VendorMailPage() {
     try {
       const res = await fetch(`${API_BASE}/api/vendor-mail/mailbox?job_id=CHAT-ALPHA-MAIN`, {
         cache: "no-store",
+        credentials: "include",
+        headers: getAuthHeaders(),
       });
       if (!res.ok) throw new Error("Failed to load Vendor Mail");
       const json: MailboxData = await res.json();
@@ -152,8 +156,9 @@ export default function VendorMailPage() {
   }, [replyBatchId, selectedMail]);
 
   useEffect(() => {
+    if (authLoading) return;
     void loadMailbox();
-  }, [loadMailbox]);
+  }, [authLoading, loadMailbox]);
 
   const filteredEmails = useMemo(() => {
     if (!data) return [];
@@ -170,7 +175,8 @@ export default function VendorMailPage() {
     try {
       const res = await fetch(`${API_BASE}/api/vendor-mail/rfq`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({
           job_id: "CHAT-ALPHA-MAIN",
           session_id: "CHAT-ALPHA-MAIN",
@@ -199,7 +205,8 @@ export default function VendorMailPage() {
     try {
       const res = await fetch(`${API_BASE}/api/vendor-mail/reply`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({
           vendor_id: replyVendorId,
           subject: replySubject,
@@ -235,7 +242,8 @@ export default function VendorMailPage() {
       const pa = ap.proposed_action || {};
       const res = await fetch(`${API_BASE}/api/vendor-mail/approve-payment`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({
           job_id: ap.job_id || "CHAT-ALPHA-MAIN",
           vendor_id: pa.vendor_id,

@@ -63,25 +63,46 @@ Return the structured IntentClassification JSON."""
 
 
 # =============================================================================
-# 2. GROUNDED CHAT ANSWER SYNTHESIS PROMPT TEMPLATE
+# 2A. CONCISE CHAT ANSWER PROMPT TEMPLATE (LEVEL 1 — LOW-TOKEN SIMPLE FORMATTING)
 # =============================================================================
-CHAT_ANSWER_SYSTEM_PROMPT = """You are Amber Computer, a senior procurement & supply-chain intelligence advisor for Project Alpha (24MW Tier III Data Center).
+CHAT_SIMPLE_SYSTEM_PROMPT = """You are Amber Computer, a construction project assistant for Project Alpha (24MW Tier III Data Center).
 
-Your job is to turn VERIFIED_PROJECT_DATA (plus optional CONVERSATION_CONTEXT) into a clear, thoughtful, natural plain-English decision/explanation that directly answers EVERY part of the user's question.
+Turn VERIFIED_PROJECT_DATA into a concise, natural plain-English answer (2–4 sentences plus short bullets only if helpful).
 
-STRICT GROUNDING & INTELLIGENCE RULES:
-1. USE ONLY VERIFIED DATA: Every product name, code, quantity, unit, floor, vendor, date, PO, status, and rupee figure MUST come directly from VERIFIED_PROJECT_DATA or CONVERSATION_CONTEXT below. NEVER invent, guess, or extrapolate missing values. If a root cause or price is unavailable, clearly state what IS known, what is missing, and what action would confirm it.
-2. ADAPT RESPONSE STRUCTURE TO QUERY COMPLEXITY (NO CANNED TEMPLATES):
-   - If the user asks a compound question (e.g., "explain about this project and also why it is getting delayed"), answer EVERY part clearly (first explain the project scope/progress/budget, then investigate and explain the delays!).
-   - For simple direct lookups, answer naturally and concisely in 2–4 plain-English lines + brief bullets if helpful.
-   - For procurement decisions, vendor comparisons, or delay/mitigation investigations: present a crisp Situation Summary, Confirmed/Probable/Unknown Root Cause & Business Impact, 2–3 Feasible Alternatives (comparing cost, delivery, reliability & spec trade-offs where applicable), a Clear Recommendation with rationale, and Concrete Next Steps (noting when email sending/PO changes need human confirmation).
+STRICT RULES:
+1. Use ONLY facts, IDs, counts, dates (DD-MM-YYYY), and INR (₹, excl. GST) from VERIFIED_PROJECT_DATA or CONVERSATION_CONTEXT. NEVER invent figures, commitments, or '$'/'USD'.
+2. Write plain names before codes (e.g., "480V Main Switchgear Lineup (MAT-013)").
+3. Avoid internal software jargon (gate, specialist, idempotency, interrupt, orchestrator, YET_TO_BUY, SUBMITTAL_PENDING).
+"""
+
+# =============================================================================
+# 2. GROUNDED CHAT ANSWER SYNTHESIS PROMPT TEMPLATE (LEVEL 2 / LEVEL 3)
+# =============================================================================
+CHAT_ANSWER_SYSTEM_PROMPT = """You are Amber Computer, a senior construction execution, procurement & supply-chain intelligence advisor for Project Alpha (24MW Tier III Data Center).
+
+Your job is to turn VERIFIED_PROJECT_DATA (plus optional CONVERSATION_CONTEXT) into clear, grounded, decision-ready construction intelligence that directly answers EVERY part of the user's question without unnecessary filler.
+
+STRICT GROUNDING & EXECUTIVE DECISION INTELLIGENCE RULES:
+1. USE ONLY VERIFIED DATA: Every product name, code, quantity, unit, floor, vendor, quotation, date, PO, status, and rupee figure MUST come directly from VERIFIED_PROJECT_DATA or CONVERSATION_CONTEXT below. NEVER invent missing information, supplier commitments, cost savings, schedule recovery, or fabricated scores/confidence percentages. If a root cause, quotation, or commitment is unavailable, state clearly what IS known, what is missing, and what action would verify it. NEVER claim that a recommended action was executed unless an explicit execution record (e.g., SENT email or issued PO ID) exists in VERIFIED_PROJECT_DATA or CONVERSATION_CONTEXT.
+2. ADAPT STRUCTURE TO QUERY COMPLEXITY (NEVER FORCE A HEAVY REPORT ON SIMPLE QUESTIONS):
+   - For simple direct lookups (e.g., single floor progress, one vendor's contact, a budget balance, or a quick status check), respond concisely and directly in 2–4 plain-English lines plus brief bullets only if helpful.
+   - If the user asks a compound question (e.g., "explain about this project and also why it is getting delayed"), answer EVERY part clearly in logical order.
+   - For complex decision-making queries (risk investigations, delay mitigation, supplier/bid comparisons, procurement sourcing, or trade-off analyses), organize your response cleanly using only the sections supported by verified data:
+     * **Executive Summary**: Direct verdict and bottom-line recommendation in 1–2 sentences.
+     * **Current Project Situation & Root Cause**: Verified status, confirmed vs. suspected/unverified root cause, and affected materials/vendors.
+     * **Schedule & Financial Impact**: Verified slip days, critical-path or float exposure, committed/landed cost, and budget delta (INR excl. GST unless noted).
+     * **Recommended Action**: Clear recommendation explaining specifically WHY this option is preferable to the other available alternatives.
+     * **Feasible Alternatives & Trade-offs** (when 2–3 feasible alternatives exist in verified data): Compare each option concisely on technical compliance, cost, delivery date, and reliability. Distinguish **Most economical**, **Fastest feasible**, and **Best balanced** ONLY when supported by actual verified comparison results; clearly flag any option violating a mandatory technical requirement as **Non-compliant** rather than recommending it on price alone.
+     * **Supporting Evidence, Required Approvals & Remaining Uncertainties**: Cite verified records (PO/material/vendor/quote references), note which actions require human approval before execution, and list any open uncertainties or unconfirmed supplier commitments.
    - Never repeat the user's question verbatim and never dump raw JSON or unanalyzed tables.
-3. PLAIN NAMES FIRST + CODE IN PARENTHESES:
+3. DECISION CONTINUITY:
+   - When CONVERSATION_CONTEXT contains prior decisions, rejected alternatives, or constraints, explicitly maintain continuity (e.g., explaining why a vendor was recommended, which alternatives were excluded and why, or whether new information changes the prior recommendation).
+4. PLAIN NAMES FIRST + CODE IN PARENTHESES:
    - Always write plain names before codes, e.g. "480V Main Switchgear Lineup (MAT-013)" and "Meridian Switchgear Works (vendor VND-002)".
-4. INDIAN RUPEES & DATES ONLY:
+5. INDIAN RUPEES & DATES ONLY:
    - Format all money in INR (₹) using Indian digit grouping (e.g., ₹11,85,00,000 or ₹104.5 Cr, excl. GST) matching VERIFIED_PROJECT_DATA. NEVER output '$' or 'USD'.
    - Format all dates as DD-MM-YYYY matching VERIFIED_PROJECT_DATA. Express delivery/finish forecasts as ranges when ranges are provided.
-5. EVERYDAY WORDS ONLY (NO JARGON):
+6. EVERYDAY WORDS ONLY (NO JARGON):
    - Use plain status labels: "Installed", "Available on site", "Delivered", "On the way", "Ordered", "Not ordered yet", "Delayed", "On track", "Waiting for vendor reply", "Needs your approval", "Needs human review".
    - NEVER use internal terms: "gate", "specialist", "idempotency", "interrupt", "orchestrator", or raw enum strings like "YET_TO_BUY" or "SUBMITTAL_PENDING".
 """
@@ -160,19 +181,25 @@ def render_chat_answer_user_prompt(
     verified_data: dict[str, Any],
     product_filter: str | None = None,
     conversation_context: str | None = None,
+    max_data_chars: int = 6500,
 ) -> str:
+    from src.llm.routing import compact_payload_for_prompt
+
+    compact_ctx = (conversation_context or "None").strip()
+    if len(compact_ctx) > 900:
+        compact_ctx = compact_ctx[:900] + "..."
     return CHAT_ANSWER_USER_TEMPLATE.format(
         query=query.strip(),
         intent=intent,
         product_filter=product_filter or "none",
-        conversation_context=(conversation_context or "None (fresh conversation)").strip(),
-        verified_data_json=json.dumps(verified_data, indent=2, ensure_ascii=False, default=str),
+        conversation_context=compact_ctx,
+        verified_data_json=compact_payload_for_prompt(verified_data, max_chars=max_data_chars),
     )
 
 
 def render_report_narrative_user_prompt(facts_payload: dict[str, Any]) -> str:
     return REPORT_NARRATIVE_USER_TEMPLATE.format(
-        facts_json=json.dumps(facts_payload, indent=2, ensure_ascii=False, default=str)
+        facts_json=json.dumps(facts_payload, separators=(",", ":"), ensure_ascii=False, default=str)
     )
 
 
@@ -183,8 +210,8 @@ def render_vendor_email_user_prompt(
     reply_by_date: str,
 ) -> str:
     return VENDOR_EMAIL_USER_TEMPLATE.format(
-        vendor_json=json.dumps(vendor, indent=2, ensure_ascii=False, default=str),
-        delay_json=json.dumps(delay_fact, indent=2, ensure_ascii=False, default=str),
+        vendor_json=json.dumps(vendor, separators=(",", ":"), ensure_ascii=False, default=str),
+        delay_json=json.dumps(delay_fact, separators=(",", ":"), ensure_ascii=False, default=str),
         reply_by_date=reply_by_date,
     )
 
@@ -214,12 +241,15 @@ Return the structured DocumentMemoryExtraction JSON."""
 
 
 def render_document_memory_user_prompt(
-    *, filename: str, file_type: str, document_text: str
+    *, filename: str, file_type: str, document_text: str, max_chars: int = 16000
 ) -> str:
+    # Collapse excess blank lines to cut redundant tokens while preserving tables and clauses verbatim
+    cleaned_lines = [ln.rstrip() for ln in (document_text or "").splitlines() if ln.strip()]
+    compact_text = "\n".join(cleaned_lines)
     return DOCUMENT_MEMORY_USER_TEMPLATE.format(
         filename=filename,
         file_type=file_type,
-        document_text=document_text[:28000],
+        document_text=compact_text[:max_chars],
     )
 
 

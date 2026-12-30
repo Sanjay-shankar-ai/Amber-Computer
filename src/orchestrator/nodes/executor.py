@@ -8,6 +8,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from src.llm.client import StructuredOutputEscalationError
+from src.llm.routing import compact_payload_for_prompt, select_synthesis_decision
 from src.orchestrator.state import AgentState, OrchestratorDeps
 from src.schemas.common import ConfidenceAssessment, SourceCitation
 from src.tools.fault_injector import TransientToolError
@@ -267,6 +268,22 @@ def make_tool_executor_node(deps: OrchestratorDeps):
                             if compact_findings
                             else budget_block
                         )
+                # Deduplicate overlapping findings by (entity_id, category) so exposure is not repeated
+                if isinstance(compact_findings, list):
+                    dedup_f: list[Any] = []
+                    seen_fk: set[tuple[str, str]] = set()
+                    for item_f in compact_findings:
+                        if isinstance(item_f, dict):
+                            fk = (
+                                str(item_f.get("entity_id") or item_f.get("material_id") or item_f.get("submittal_id") or item_f.get("vendor_id") or "").upper(),
+                                str(item_f.get("category") or item_f.get("risk_level") or item_f.get("status") or "").upper(),
+                            )
+                            if fk[0] and fk in seen_fk:
+                                continue
+                            if fk[0]:
+                                seen_fk.add(fk)
+                        dedup_f.append(item_f)
+                    compact_findings = dedup_f
                 prior_facts.append(
                     {
                         "step_id": s["step_id"],
@@ -332,28 +349,40 @@ def make_tool_executor_node(deps: OrchestratorDeps):
             missing_objs = [ro for ro in req_objs if ro not in set(covered_objectives)]
             cits = [c.model_dump() for c in deps.store.get_citations(job_id)]
             conflicts = [c.model_dump() for c in deps.store.get_disagreements(job_id)]
+            synth_route = select_synthesis_decision(
+                objective=str(job.get("objective") or ""),
+                prior_facts=prior_facts,
+                conflicts=conflicts,
+                required_objectives=req_objs,
+            )
             try:
-                synth = deps.llm.call_structured(
-                    schema=SynthesisOutput,
-                    system_prompt=(
-                        "You synthesize verified construction procurement findings from MULTIPLE specialists and tools into a coherent executive analysis. "
-                        "STRICT RULES: Combine findings across procurement, approvals, budget, and schedule dependencies without dropping earlier specialist outputs. "
-                        "Never fabricate vendors, models, numbers, dates, or citations. "
-                        "Copy exact verified citations from VERIFIED_CITATIONS only. Flag any missing data honestly."
+                synth_kwargs: dict[str, Any] = {
+                    "schema": SynthesisOutput,
+                    "system_prompt": (
+                        "You synthesize verified construction & procurement findings from MULTIPLE specialists and tools into a coherent executive analysis. "
+                        "STRICT RULES: Combine findings across procurement, approvals, compliance, budget, and schedule dependencies without dropping earlier specialist outputs. "
+                        "Resolve cross-specialist differences using source authority (executed PO > confirmed quotation > approved submittal > catalog estimate) and evidence freshness — NEVER simply prefer whichever specialist ran last. "
+                        "If a material contradiction remains unresolved in CONFLICTS, disclose it clearly and do not assume irreversible actions are safe. "
+                        "Never double-count overlapping financial exposure or overlapping schedule delays. Never confuse uncommitted budget with available savings. "
+                        "Never fabricate vendors, models, numbers, dates, or citations. Copy exact verified citations from VERIFIED_CITATIONS only. Flag any missing data honestly."
                     ),
-                    user_prompt=(
+                    "user_prompt": (
                         f"OBJECTIVE: {job['objective']}\n"
                         f"FOCUS: {inputs.get('focus', step['description'])}\n"
                         f"COMPLETENESS: covered={sorted(set(covered_objectives))}, missing={missing_objs}\n\n"
-                        f"FINDINGS:\n{json.dumps(prior_facts, separators=(',', ':'), default=str)[:5500]}\n\n"
-                        f"CONFLICTS:{json.dumps(conflicts, separators=(',', ':'), default=str)[:1000]}\n\n"
+                        f"FINDINGS:\n{compact_payload_for_prompt(prior_facts, max_chars=5200)}\n\n"
+                        f"CONFLICTS:{compact_payload_for_prompt(conflicts, max_chars=1000)}\n\n"
                         f"VERIFIED_CITATIONS:{json.dumps([{k: (v[:120] if k == 'excerpt' and isinstance(v, str) else v) for k, v in c.items()} for c in cits[:12]], separators=(',', ':'), default=str)}"
                     ),
-                    tier="cheap",
-                    job_id=job_id,
-                    node_name="synthesis",
-                    step_id=step_id,
-                )
+                    "tier": synth_route.tier,
+                    "job_id": job_id,
+                    "node_name": "synthesis",
+                    "step_id": step_id,
+                }
+                if hasattr(deps.llm, "route_for_tier"):
+                    synth_kwargs["role"] = synth_route.role
+                    synth_kwargs["allow_escalation"] = True
+                synth = deps.llm.call_structured(**synth_kwargs)
             except (StructuredOutputEscalationError, Exception) as exc:
                 verified_lines = [
                     f"{pf['actor']}: {pf['summary']}"
@@ -552,6 +581,48 @@ def _call_specialist_sync(
     return deps.registry.call_specialist(specialist_id, tool_name, inputs)
 
 
+def _enrich_specialist_inputs_from_context(
+    specialist_id: str,
+    inputs: dict[str, Any],
+    state: AgentState,
+    upstream_steps: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Propagate structured constraints and verified upstream specialist findings into specialist inputs."""
+    merged = dict(inputs or {})
+    qc = state.get("query_constraints") or {}
+
+    if qc.get("budget_limit_inr") is not None:
+        merged.setdefault("budget_limit_inr", qc["budget_limit_inr"])
+    if qc.get("deadline_date"):
+        merged.setdefault("target_date", qc["deadline_date"])
+    if qc.get("delay_gt_days") is not None:
+        merged.setdefault("delay_gt_days", qc["delay_gt_days"])
+        if specialist_id == "schedule-risk-scorer":
+            merged.setdefault("overdue_gt_days", qc["delay_gt_days"])
+    if qc.get("package_id"):
+        merged.setdefault("package_id", qc["package_id"])
+
+    # Consume structured identifiers from verified upstream specialist outputs (e.g., bid-leveler -> compliance/schedule)
+    for ps in reversed(upstream_steps):
+        out = ps.get("output")
+        if not isinstance(out, dict):
+            continue
+        if out.get("package_id") and not merged.get("package_id"):
+            merged["package_id"] = out["package_id"]
+        if specialist_id == "spec-compliance-checker" and not merged.get("entity_id"):
+            rec_vid = out.get("recommended_vendor_id")
+            for b in out.get("leveled_bids") or []:
+                if isinstance(b, dict) and rec_vid and b.get("vendor_id") == rec_vid and b.get("bid_id"):
+                    merged["entity_id"] = b["bid_id"]
+                    break
+        if specialist_id == "vendor-comms-drafter" and not merged.get("entity_id"):
+            for rr in out.get("ranked_risks") or []:
+                if isinstance(rr, dict) and rr.get("entity_id"):
+                    merged["entity_id"] = rr["entity_id"]
+                    break
+    return merged
+
+
 def make_specialist_caller_node(deps: OrchestratorDeps):
     def specialist_caller(state: AgentState) -> dict[str, Any]:
         job_id = state["job_id"]
@@ -566,14 +637,15 @@ def make_specialist_caller_node(deps: OrchestratorDeps):
         assert step is not None
         specialist_id = step["target_name"]
         tool_name = step.get("tool_name")
-        inputs = dict(step.get("inputs") or {})
+        raw_inputs = dict(step.get("inputs") or {})
         max_retries = int(step.get("max_retries", deps.settings.max_step_retries))
 
-        # Share compact verified upstream findings so specialists collaborate rather than running in isolation
+        # Share structured constraints & verified upstream findings so specialists collaborate rather than running in isolation
         upstream_steps = [
             ps for ps in deps.store.get_latest_steps(job_id)
             if ps["status"] in ("VERIFIED", "EXECUTED") and ps["step_id"] != step_id and ps.get("output_summary")
         ]
+        inputs = _enrich_specialist_inputs_from_context(specialist_id, raw_inputs, state, upstream_steps)
         upstream_context_note = "; ".join(f"{ps['step_id']} ({ps['target_name']}): {ps['output_summary']}" for ps in upstream_steps)[:1200]
         eff_scope_query = str(inputs.get("scope_query") or inputs.get("query") or job["objective"])
         if upstream_context_note and "[Upstream Findings:" not in eff_scope_query:
@@ -682,7 +754,12 @@ def make_parallel_batch_executor_node(deps: OrchestratorDeps):
             kind = step["step_kind"]
             target = step["target_name"]
             tool_name = step.get("tool_name")
-            inputs = dict(step.get("inputs") or {})
+            raw_inputs = dict(step.get("inputs") or {})
+            inputs = (
+                _enrich_specialist_inputs_from_context(target, raw_inputs, state, upstream_steps)
+                if kind == "specialist"
+                else raw_inputs
+            )
             max_retries = int(step.get("max_retries", deps.settings.max_step_retries))
             eff_scope_query = str(inputs.get("scope_query") or inputs.get("query") or job["objective"])
             if upstream_context_note and "[Upstream Findings:" not in eff_scope_query:

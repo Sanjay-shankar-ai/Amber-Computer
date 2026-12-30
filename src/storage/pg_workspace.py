@@ -193,17 +193,23 @@ def ensure_dataset_schema(adapter: PostgresPoolAdapter) -> None:
     with _LOCK:
         if cache_key in _INITIALIZED_DSNS:
             return
-        with adapter.pool.connection() as conn:
-            with conn.transaction():
-                conn.execute(POSTGRES_DATASET_SCHEMA_SQL)
+        adapter.ensure_ready()
+        with adapter.transaction() as conn:
+            conn.execute(POSTGRES_DATASET_SCHEMA_SQL)
         _INITIALIZED_DSNS.add(cache_key)
 
 
-def register_pg_workspace(data_dir: Path | str, adapter: Optional[PostgresPoolAdapter]) -> None:
+def register_pg_workspace(
+    data_dir: Path | str,
+    adapter: Optional[PostgresPoolAdapter],
+    *,
+    defer_schema: bool = False,
+) -> None:
     """Associate an active PostgresPoolAdapter with a workspace data directory."""
     if adapter is None:
         return
-    ensure_dataset_schema(adapter)
+    if not defer_schema:
+        ensure_dataset_schema(adapter)
     key = Path(data_dir).resolve()
     with _LOCK:
         _REGISTERED_WORKSPACES[key] = adapter
@@ -214,7 +220,9 @@ def get_workspace_pg_adapter(data_dir: Path | str) -> Optional[PostgresPoolAdapt
     key = Path(data_dir).resolve()
     with _LOCK:
         if key in _REGISTERED_WORKSPACES:
-            return _REGISTERED_WORKSPACES[key]
+            adapter = _REGISTERED_WORKSPACES[key]
+            ensure_dataset_schema(adapter)
+            return adapter
 
     from src.config import get_settings
 
@@ -227,9 +235,11 @@ def get_workspace_pg_adapter(data_dir: Path | str) -> Optional[PostgresPoolAdapt
     global _DEFAULT_ADAPTER
     with _LOCK:
         if key in _REGISTERED_WORKSPACES:
-            return _REGISTERED_WORKSPACES[key]
+            adapter = _REGISTERED_WORKSPACES[key]
+            ensure_dataset_schema(adapter)
+            return adapter
         if _DEFAULT_ADAPTER is None or _DEFAULT_ADAPTER.dsn != cfg.database_url:
-            _DEFAULT_ADAPTER = PostgresPoolAdapter(str(cfg.database_url))
+            _DEFAULT_ADAPTER = PostgresPoolAdapter(str(cfg.database_url), defer_init=True)
         ensure_dataset_schema(_DEFAULT_ADAPTER)
         _REGISTERED_WORKSPACES[key] = _DEFAULT_ADAPTER
         return _DEFAULT_ADAPTER

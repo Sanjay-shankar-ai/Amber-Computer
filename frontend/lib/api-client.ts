@@ -1,3 +1,4 @@
+import { getAuthHeaders } from "./chat-api";
 import { SourceDocumentView } from "./types";
 
 const DEFAULT_API_BASE =
@@ -24,7 +25,11 @@ export class AmberApiClient {
 
   async fetchSource(document: string, locator: string): Promise<SourceDocumentView> {
     const url = `${this.baseUrl}/api/sources?doc=${encodeURIComponent(document)}&locator=${encodeURIComponent(locator)}`;
-    const res = await fetch(url, { cache: "no-store" });
+    const res = await fetch(url, {
+      cache: "no-store",
+      credentials: "include",
+      headers: getAuthHeaders(),
+    });
     if (!res.ok) throw new Error(`GET /api/sources failed (${res.status})`);
     return res.json();
   }

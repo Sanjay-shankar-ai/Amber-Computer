@@ -99,70 +99,143 @@ export function SourcingRecommendationCards({
                 ? "Compatible alternative"
                 : "Compatible match");
             const isConfirmedQuote = cost.price_certainty === "CONFIRMED_QUOTATION";
+            const isSupplierConfirmed = deliv.delivery_confidence === "CONFIRMED_COMMITMENT";
+            const isCompliant = c.mandatory_passed !== false && unverified.length === 0;
+            const withinBudget = cost.within_budget;
+            const meetsDeadline = deliv.meets_deadline;
 
             return (
               <div
                 key={c.sku_id}
                 data-testid={`vendor-card-${c.sku_id}`}
-                className="rounded-card border border-sand bg-paper p-4 flex flex-col justify-between space-y-3 shadow-soft"
+                className="rounded-card border border-sand bg-paper p-4 flex flex-col justify-between space-y-3 shadow-soft min-w-0"
               >
-                <div className="space-y-2">
-                  <div className="flex items-start justify-between gap-2">
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-start justify-between gap-1.5">
                     <span className="rounded bg-navy px-2 py-0.5 text-[10.5px] font-bold text-white leading-snug">
                       {opt.title}
                     </span>
-                    <span className="font-mono text-xs font-bold text-gold-ink shrink-0">
-                      {c.weighted_score}/100
+                    <span
+                      className={
+                        isCompliant
+                          ? "rounded-full bg-status-success-bg px-2 py-0.5 text-[10px] font-semibold text-status-success shrink-0"
+                          : "rounded-full bg-status-warning-bg px-2 py-0.5 text-[10px] font-semibold text-status-warning-ink shrink-0"
+                      }
+                    >
+                      {isCompliant ? "Compliant" : "Needs Verification"}
                     </span>
                   </div>
 
-                  <div>
-                    <div className="font-heading text-sm font-bold text-navy leading-snug">
+                  <div className="min-w-0">
+                    <div className="font-heading text-sm font-bold text-navy leading-snug break-words">
                       {c.vendor_name}
                     </div>
-                    <div className="text-[11.5px] text-ink-muted">
+                    <div className="text-[11.5px] text-ink-muted break-words">
                       {c.product_name} (<span className="font-mono">{c.sku_id}</span>)
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-1.5 pt-1 text-[11.5px] border-t border-sand/70">
-                    <div>
-                      <span className="block text-[10.5px] text-ink-muted">Total Landed Cost</span>
-                      <strong className="text-navy font-mono">
+                  <div className="grid grid-cols-2 gap-2 pt-2 text-[11.5px] border-t border-sand/70">
+                    <div className="min-w-0">
+                      <span className="block text-[10px] uppercase tracking-wider text-ink-muted">
+                        Quoted / Pre-Tax
+                      </span>
+                      <strong className="text-navy font-mono block truncate">
+                        {cost.pre_tax_total_inr != null ? formatINR(cost.pre_tax_total_inr) : "—"}
+                      </strong>
+                      <span
+                        className={
+                          isConfirmedQuote
+                            ? "inline-block mt-0.5 rounded bg-status-success-bg px-1.5 py-px text-[9.5px] font-semibold text-status-success"
+                            : "inline-block mt-0.5 rounded bg-beige px-1.5 py-px text-[9.5px] font-medium text-ink-muted"
+                        }
+                      >
+                        {isConfirmedQuote ? "Confirmed Quote" : "Catalog Estimate"}
+                      </span>
+                    </div>
+
+                    <div className="min-w-0">
+                      <span className="block text-[10px] uppercase tracking-wider text-ink-muted">
+                        Total Landed Cost
+                      </span>
+                      <strong className="text-navy font-mono block truncate">
                         {formatINR(cost.total_landed_cost_inr)}
                       </strong>
-                      <span className="block text-[10px] text-ink-muted">
-                        {isConfirmedQuote ? "Confirmed quote" : "Estimated catalog"}
+                      <span
+                        className={
+                          withinBudget === true
+                            ? "block text-[10px] font-medium text-status-success"
+                            : withinBudget === false
+                            ? "block text-[10px] font-medium text-status-risk"
+                            : "block text-[10px] text-ink-muted"
+                        }
+                      >
+                        {withinBudget === true
+                          ? cost.remaining_budget_inr != null
+                            ? `Within budget (${formatINR(cost.remaining_budget_inr)} left)`
+                            : "Within budget"
+                          : withinBudget === false
+                          ? "Exceeds budget cap"
+                          : "Incl. GST & freight"}
                       </span>
                     </div>
-                    <div>
-                      <span className="block text-[10.5px] text-ink-muted">Estimated Arrival</span>
-                      <strong className="text-navy font-mono">
+
+                    <div className="min-w-0">
+                      <span className="block text-[10px] uppercase tracking-wider text-ink-muted">
+                        Estimated Delivery
+                      </span>
+                      <strong className="text-navy font-mono block">
                         {formatIndianDate(deliv.estimated_delivery_date)}
                       </strong>
-                      <span className="block text-[10px] text-ink-muted">
-                        {deliv.delivery_confidence === "CONFIRMED_COMMITMENT"
+                      <span
+                        className={
+                          meetsDeadline === true
+                            ? "block text-[10px] font-medium text-status-success"
+                            : meetsDeadline === false
+                            ? "block text-[10px] font-medium text-status-risk"
+                            : "block text-[10px] text-ink-muted"
+                        }
+                      >
+                        {meetsDeadline === true
+                          ? "Meets schedule"
+                          : meetsDeadline === false
+                          ? "Misses deadline"
+                          : isSupplierConfirmed
                           ? "Supplier confirmed"
-                          : "Estimated schedule"}
+                          : "Catalog lead time"}
                       </span>
                     </div>
-                    <div>
-                      <span className="block text-[10.5px] text-ink-muted">Specification Match</span>
-                      <strong className="text-navy">{specLabel}</strong>
-                    </div>
-                    <div>
-                      <span className="block text-[10.5px] text-ink-muted">On-Time History</span>
-                      <strong className="text-navy">{c.on_time_delivery_pct}%</strong>
+
+                    <div className="min-w-0">
+                      <span className="block text-[10px] uppercase tracking-wider text-ink-muted">
+                        Spec &amp; Reliability
+                      </span>
+                      <strong className="text-navy block truncate" title={specLabel}>
+                        {specLabel}
+                      </strong>
+                      <span className="block text-[10px] text-ink-muted">
+                        {c.on_time_delivery_pct != null
+                          ? `${c.on_time_delivery_pct}% on-time history`
+                          : "History not recorded"}
+                      </span>
                     </div>
                   </div>
 
                   {unverified.length > 0 && (
                     <div className="rounded border border-status-warning/35 bg-status-warning-bg/50 px-2 py-1 text-[10.5px] text-status-warning-ink">
-                      Needs confirmation: {unverified.join(", ")}
+                      Pending verification: {unverified.join(", ")}
                     </div>
                   )}
 
-                  <p className="text-[11px] text-ink-muted leading-relaxed pt-0.5">{opt.rationale}</p>
+                  <div className="rounded-control bg-beige/45 px-2.5 py-2 text-[11px] text-ink leading-relaxed">
+                    <span className="font-semibold text-navy">Why recommended: </span>
+                    {opt.rationale}
+                    {!isConfirmedQuote && (
+                      <span className="block mt-1 text-[10px] text-ink-muted">
+                        Basis: Catalog estimate — request a binding RFQ before final award.
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 <div className="flex gap-2 pt-2.5 border-t border-sand">
@@ -174,7 +247,7 @@ export function SourcingRecommendationCards({
                     className="flex-1 inline-flex items-center justify-center gap-1 rounded-control border border-navy bg-white px-2.5 py-1.5 text-[11.5px] font-semibold text-navy hover:bg-beige disabled:opacity-50 cursor-pointer"
                   >
                     <Send className="h-3 w-3" />
-                    <span>{busyKey === `rfq-${c.sku_id}` ? "Preparing..." : "Send RFQ"}</span>
+                    <span>{busyKey === `rfq-${c.sku_id}` ? "Preparing..." : "Draft RFQ"}</span>
                   </button>
                   <button
                     type="button"
@@ -184,7 +257,7 @@ export function SourcingRecommendationCards({
                     className="flex-1 inline-flex items-center justify-center gap-1 rounded-control bg-navy px-2.5 py-1.5 text-[11.5px] font-semibold text-white hover:bg-navy-deep disabled:opacity-50 cursor-pointer"
                   >
                     <ShoppingCart className="h-3 w-3" />
-                    <span>{busyKey === `po-${c.sku_id}` ? "Checking..." : "Approve PO"}</span>
+                    <span>{busyKey === `po-${c.sku_id}` ? "Checking..." : "PO Preview"}</span>
                   </button>
                 </div>
               </div>
@@ -206,22 +279,46 @@ export function SourcingRecommendationCards({
       {excluded.length > 0 && (
         <details className="rounded-card border border-sand bg-beige/60 px-3.5 py-2.5 text-[11.5px]">
           <summary className="font-semibold text-navy cursor-pointer">
-            Excluded Vendors ({excluded.length} did not meet mandatory gates)
+            Non-Compliant &amp; Excluded Alternatives ({excluded.length} disqualified — not recommended even if lower priced)
           </summary>
           <div className="mt-2 space-y-1.5">
-            {excluded.slice(0, 5).map((ex: any) => (
-              <div
-                key={ex.sku_id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded bg-white px-2.5 py-1.5 border border-sand/60"
-              >
-                <span className="font-medium text-navy">
-                  {ex.vendor_name} ({ex.sku_id}) · {formatINR(ex.cost?.total_landed_cost_inr)}
-                </span>
-                <span className="text-status-risk">
-                  {(ex.failed_constraints || []).join(" | ")}
-                </span>
-              </div>
-            ))}
+            {excluded.slice(0, 6).map((ex: any) => {
+              const failedList: string[] = Array.isArray(ex.failed_constraints)
+                ? ex.failed_constraints
+                : [];
+              const isSpecNonCompliant =
+                ex.spec_match?.classification === "INCOMPATIBLE" ||
+                failedList.some((f) =>
+                  /\b(spec|technical|certif|standard|incompatible|rating|voltage|capacity|mandatory|compliance)\b/i.test(
+                    String(f)
+                  )
+                );
+              return (
+                <div
+                  key={ex.sku_id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded bg-white px-2.5 py-1.5 border border-sand/60"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <span
+                      className={
+                        isSpecNonCompliant
+                          ? "rounded bg-status-risk-bg px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-status-risk shrink-0"
+                          : "rounded bg-status-warning-bg px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-status-warning-ink shrink-0"
+                      }
+                    >
+                      {isSpecNonCompliant ? "Non-Compliant" : "Excluded"}
+                    </span>
+                    <span className="font-medium text-navy break-words">
+                      {ex.vendor_name} (<span className="font-mono text-[10.5px]">{ex.sku_id}</span>) ·{" "}
+                      {formatINR(ex.cost?.total_landed_cost_inr)}
+                    </span>
+                  </div>
+                  <span className="text-status-risk text-[11px] break-words">
+                    {failedList.join(" · ") || "Failed mandatory project constraints"}
+                  </span>
+                </div>
+              );
+            })}
           </div>
         </details>
       )}

@@ -14,6 +14,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
+from src.auth.tenant import get_current_tenant_context, is_demo_project_alpha_context
 from src.chat.floor_progress import merge_floors_with_updates
 from src.reports.metrics_engine import build_executive_report_skeleton
 from src.schemas.common import SourceCitation
@@ -44,7 +45,9 @@ def _add_days(iso_date: str, days: int) -> str:
 
 
 def _pv_cache_scope(store: StateStore, session_id: str) -> str:
-    return f"{getattr(store, 'pg_schema', None) or 'public'}::{session_id}"
+    ctx = get_current_tenant_context()
+    tenant_ns = ctx.cache_namespace() if ctx is not None else "global"
+    return f"{getattr(store, 'pg_schema', None) or 'public'}::{tenant_ns}::{session_id}"
 
 
 _PV_CACHE_LOCK = threading.Lock()
@@ -156,7 +159,61 @@ class ProjectViewService:
         return out
 
     def get_summary(self, session_id: Optional[str] = None) -> ProjectSummaryResponse:
-        sid = session_id or self.default_session_id
+        ctx = get_current_tenant_context()
+        if ctx is not None and not is_demo_project_alpha_context(ctx):
+            today_iso = date.today().isoformat()
+            proj_name = ctx.project_id
+            proj_loc = "Workspace project not configured yet"
+            budget_inr = 0
+            try:
+                from src.storage.tenant_store import TenantStore
+
+                for p in TenantStore(self.store).list_projects(
+                    organization_id=ctx.organization_id,
+                    workspace_id=ctx.workspace_id,
+                ):
+                    if str(p.get("project_id") or "") == ctx.project_id:
+                        proj_name = str(p.get("name") or ctx.project_id)
+                        proj_loc = str(p.get("location") or "Location not set")
+                        budget_inr = int(p.get("allocated_budget_inr") or 0)
+                        break
+            except Exception:
+                pass
+            return ProjectSummaryResponse(
+                currency="INR",
+                project_id=ctx.project_id,
+                project_name=proj_name,
+                location=proj_loc,
+                simulated_day=1,
+                as_of_date=today_iso,
+                overall_completion_pct=0.0,
+                planned_completion_pct=0.0,
+                budget_total_inr=budget_inr,
+                budget_committed_inr=0,
+                budget_spent_inr=0,
+                budget_remaining_inr=budget_inr,
+                forecast_final_cost_inr=budget_inr,
+                floors_built=0,
+                floors_in_progress=0,
+                floors_total=0,
+                project_status="On track",
+                verdict_code="ON TRACK",
+                contract_finish_date=today_iso,
+                forecast_finish_earliest=today_iso,
+                forecast_finish_likely=today_iso,
+                forecast_finish_latest=today_iso,
+                forecast_delay_days_likely=0,
+                confidence_label="High confidence",
+                confidence_score=1.0,
+                waiting_replies_count=0,
+                pending_approvals_count=0,
+                delayed_items_count=0,
+                is_empty_workspace=True,
+                organization_id=ctx.organization_id,
+                workspace_id=ctx.workspace_id,
+            )
+
+        sid = (ctx.session_namespace if ctx is not None else None) or session_id or self.default_session_id
         ckey = (_pv_cache_scope(self.store, sid), "summary")
         with _PV_CACHE_LOCK:
             hit = _PV_CACHE.get(ckey)
@@ -234,7 +291,10 @@ class ProjectViewService:
         return mats, floor_label_by_id, vendors, pos, delay_by_mat, waiting, as_of_date
 
     def list_floors(self, session_id: Optional[str] = None) -> list[FloorOverviewItem]:
-        sid = session_id or self.default_session_id
+        ctx = get_current_tenant_context()
+        if ctx is not None and not is_demo_project_alpha_context(ctx):
+            return []
+        sid = (ctx.session_namespace if ctx is not None else None) or session_id or self.default_session_id
         ckey = (_pv_cache_scope(self.store, sid), "floors")
         with _PV_CACHE_LOCK:
             hit = _PV_CACHE.get(ckey)
@@ -265,7 +325,10 @@ class ProjectViewService:
         return out
 
     def get_floor_detail(self, floor_id: str, session_id: Optional[str] = None) -> Optional[FloorDetailResponse]:
-        floors = self._load_floors(session_id)
+        ctx = get_current_tenant_context()
+        if ctx is not None and not is_demo_project_alpha_context(ctx):
+            return None
+        floors = self._load_floors((ctx.session_namespace if ctx is not None else None) or session_id)
         norm = floor_id.strip().upper()
         fl = next(
             (
@@ -364,7 +427,10 @@ class ProjectViewService:
         )
 
     def list_products(self, session_id: Optional[str] = None) -> list[ProductChipItem]:
-        sid = session_id or self.default_session_id
+        ctx = get_current_tenant_context()
+        if ctx is not None and not is_demo_project_alpha_context(ctx):
+            return []
+        sid = (ctx.session_namespace if ctx is not None else None) or session_id or self.default_session_id
         ckey = (_pv_cache_scope(self.store, sid), "products")
         with _PV_CACHE_LOCK:
             hit = _PV_CACHE.get(ckey)
@@ -421,7 +487,11 @@ class ProjectViewService:
         return out
 
     def get_product_detail(self, code: str, session_id: Optional[str] = None) -> Optional[ProductDetailResponse]:
-        mats, floor_label_by_id, vendors, pos, delay_by_mat, waiting, as_of_date = self._build_product_maps(session_id)
+        ctx = get_current_tenant_context()
+        if ctx is not None and not is_demo_project_alpha_context(ctx):
+            return None
+        sid = (ctx.session_namespace if ctx is not None else None) or session_id or self.default_session_id
+        mats, floor_label_by_id, vendors, pos, delay_by_mat, waiting, as_of_date = self._build_product_maps(sid)
         project = self._load_json("project.json") or {}
         pkg_names = {p["package_id"]: p["name"] for p in project.get("packages", [])}
 

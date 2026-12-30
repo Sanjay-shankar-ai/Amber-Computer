@@ -4,6 +4,7 @@ import React, { useState } from "react";
 import Link from "next/link";
 import { motion } from "framer-motion";
 import { ArrowRight, Layers } from "lucide-react";
+import { useApp } from "@/lib/app-context";
 import { SectionHeading } from "@/components/ui-primitives";
 import {
   ElevationFloorItem,
@@ -107,6 +108,7 @@ const PREVIEW_FLOORS: ElevationFloorItem[] = [
 ];
 
 export function ReportShowcase() {
+  const { openChatOrAuth } = useApp();
   const [hoveredFloorNum, setHoveredFloorNum] = useState<number | null>(3);
   const [hoveredFloorLabel, setHoveredFloorLabel] = useState<string | null>("Floor 3");
 
@@ -126,7 +128,11 @@ export function ReportShowcase() {
               title="See every floor, realistic structure, and 3D vision beside your chat"
               description="Hover any level on the architectural elevation to highlight that story on the 3D completed model, or open the workspace to inspect every product and delay."
             />
-            <Link href="/chat?new=1" className="btn-secondary shrink-0 self-start md:self-auto">
+            <Link
+              href="/chat?new=1"
+              onClick={(e) => openChatOrAuth(e, "/chat?new=1")}
+              className="btn-secondary shrink-0 self-start md:self-auto"
+            >
               <Layers className="h-4 w-4 text-gold-ink" />
               <span>Explore interactive view</span>
               <ArrowRight className="h-4 w-4" />

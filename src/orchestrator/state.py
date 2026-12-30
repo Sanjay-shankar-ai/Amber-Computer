@@ -33,6 +33,17 @@ RouteTarget = Literal[
 
 
 class AgentState(TypedDict, total=False):
+    # Authenticated multi-tenant execution context (immutable; never overridable by LLM)
+    authenticated_user_id: str
+    organization_id: str
+    workspace_id: str
+    project_id: str
+    verified_roles: list[str]
+    verified_permissions: list[str]
+    conversation_id: Optional[str]
+    workflow_id: str
+    is_demo_workspace: bool
+
     # Job identity & simulated clock
     job_id: str
     objective: str

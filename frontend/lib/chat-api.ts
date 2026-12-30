@@ -402,6 +402,7 @@ export interface ChatQueryResponse {
   po_preview?: Record<string, any> | null;
   report_card?: ReportCardPayload | null;
   structured_card?: StructuredAnswerPayload | null;
+  follow_up_suggestions?: string[];
   steps_taken?: string[];
   orchestrator_job_id?: string | null;
   execution_trail?: Record<string, any>[];
@@ -500,6 +501,9 @@ export interface ProjectSummary {
   pending_approvals_count: number;
   delayed_items_count: number;
   gst_note: string;
+  is_empty_workspace?: boolean;
+  organization_id?: string | null;
+  workspace_id?: string | null;
 }
 
 export interface FloorOverviewItem {
@@ -599,17 +603,47 @@ export interface ProductDetail extends ProductChipItem {
   citations: SourceRef[];
 }
 
+let _memoryBearerToken: string | null = null;
+let _activeOrgId: string | null = null;
+let _activeWorkspaceId: string | null = null;
+let _activeProjectId: string | null = null;
+
+export function setActiveAuthToken(token: string | null): void {
+  _memoryBearerToken = token && token.trim() ? token.trim() : null;
+}
+
+export function setActiveTenantHeaders(tenant: {
+  orgId?: string | null;
+  workspaceId?: string | null;
+  projectId?: string | null;
+} | null): void {
+  _activeOrgId = tenant?.orgId?.trim() || null;
+  _activeWorkspaceId = tenant?.workspaceId?.trim() || null;
+  _activeProjectId = tenant?.projectId?.trim() || null;
+}
+
 export function getAuthHeaders(): Record<string, string> {
-  if (typeof window === "undefined") return {};
+  const headers: Record<string, string> = {};
+  if (_activeOrgId) headers["X-Amber-Org-Id"] = _activeOrgId;
+  if (_activeWorkspaceId) headers["X-Amber-Workspace-Id"] = _activeWorkspaceId;
+  if (_activeProjectId) headers["X-Amber-Project-Id"] = _activeProjectId;
+
+  if (_memoryBearerToken) {
+    headers["Authorization"] = `Bearer ${_memoryBearerToken}`;
+    return headers;
+  }
+  if (typeof window === "undefined") return headers;
   try {
-    const tok = window.localStorage.getItem("amber_auth_token");
+    const tok =
+      window.sessionStorage.getItem("amber_auth_token") ||
+      window.localStorage.getItem("amber_auth_token");
     if (tok && tok.trim()) {
-      return { Authorization: `Bearer ${tok.trim()}` };
+      headers["Authorization"] = `Bearer ${tok.trim()}`;
     }
   } catch {
     // ignore storage restriction
   }
-  return {};
+  return headers;
 }
 
 const CONVERSATION_CACHE_MAX = 30;
@@ -617,12 +651,16 @@ const CONVERSATION_CACHE = new Map<string, ConversationDetailResponse>();
 const CONVERSATION_INFLIGHT = new Map<string, Promise<ConversationDetailResponse>>();
 
 function _convCacheScope(): string {
-  if (typeof window === "undefined") return "guest";
+  const tenantPart = `${_activeWorkspaceId || "default"}:${_activeProjectId || "default"}`;
+  if (_memoryBearerToken) return `${tenantPart}::tok:${_memoryBearerToken.slice(-12)}`;
+  if (typeof window === "undefined") return `${tenantPart}::guest`;
   try {
-    const tok = window.localStorage.getItem("amber_auth_token");
-    return tok && tok.trim() ? `tok:${tok.trim().slice(-12)}` : "guest";
+    const tok =
+      window.sessionStorage.getItem("amber_auth_token") ||
+      window.localStorage.getItem("amber_auth_token");
+    return tok && tok.trim() ? `${tenantPart}::tok:${tok.trim().slice(-12)}` : `${tenantPart}::guest`;
   } catch {
-    return "guest";
+    return `${tenantPart}::guest`;
   }
 }
 
@@ -643,9 +681,40 @@ function _putConvCache(conversationId: string, detail: ConversationDetailRespons
   }
 }
 
+function parseApiErrorMessage(status: number, rawBody: string, fallback: string): string {
+  const trimmed = (rawBody || "").trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      const extracted =
+        (typeof parsed?.error === "object" && parsed?.error?.message) ||
+        (typeof parsed?.detail === "string" && parsed.detail) ||
+        (typeof parsed?.message === "string" && parsed.message) ||
+        (typeof parsed?.error === "string" && parsed.error);
+      if (extracted && typeof extracted === "string") {
+        const clean = extracted.trim();
+        if (clean && !clean.startsWith("{") && !clean.includes("Traceback")) {
+          return clean;
+        }
+      }
+    } catch {
+      if (!trimmed.startsWith("{") && !trimmed.startsWith("<") && !trimmed.includes("Traceback")) {
+        return trimmed.slice(0, 240);
+      }
+    }
+  }
+  if (status === 401) return "Your session has expired. Please sign in again.";
+  if (status === 403) return "You do not have permission to perform this action in this workspace.";
+  if (status === 503 || status === 504) {
+    return "Amber's backend service is temporarily unavailable. Please retry in a moment.";
+  }
+  return fallback || `Request failed (HTTP ${status}). Please try again.`;
+}
+
 async function reqJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
+    credentials: "include",
     headers: {
       "Content-Type": "application/json",
       ...getAuthHeaders(),
@@ -654,7 +723,7 @@ async function reqJson<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const detail = await res.text().catch(() => res.statusText);
-    throw new Error(`API ${res.status}: ${detail}`);
+    throw new Error(parseApiErrorMessage(res.status, detail, res.statusText));
   }
   return (await res.json()) as T;
 }
@@ -692,17 +761,17 @@ export async function downloadReportFile(
   const sameOriginUrl = rel.startsWith("/") ? `/amber-api${rel}` : rel;
   let res: Response;
   try {
-    res = await fetch(sameOriginUrl, { method: "GET", headers: getAuthHeaders() });
+    res = await fetch(sameOriginUrl, { method: "GET", credentials: "include", headers: getAuthHeaders() });
     if (!res.ok && res.status === 404 && rel.startsWith("/")) {
-      res = await fetch(resolveBackendUrl(rel), { method: "GET", headers: getAuthHeaders() });
+      res = await fetch(resolveBackendUrl(rel), { method: "GET", credentials: "include", headers: getAuthHeaders() });
     }
   } catch {
-    res = await fetch(resolveBackendUrl(rel), { method: "GET", headers: getAuthHeaders() });
+    res = await fetch(resolveBackendUrl(rel), { method: "GET", credentials: "include", headers: getAuthHeaders() });
   }
 
   if (!res.ok) {
     const detail = await res.text().catch(() => res.statusText);
-    throw new Error(`Download failed (${res.status}): ${detail}`);
+    throw new Error(parseApiErrorMessage(res.status, detail, "Could not download the requested report."));
   }
   const disp = res.headers.get("Content-Disposition") || "";
   const match = disp.match(/filename="?([^"]+)"?/i);
@@ -845,10 +914,13 @@ export const chatApi = {
     sessionId = "CHAT-ALPHA-MAIN",
     conversationId?: string,
     onProgress?: (prog: { mode: "typing" | "steps"; label: string; intent?: ChatIntent | null }) => void,
-    onPartial?: (partial: Partial<ChatQueryResponse>) => void
+    onPartial?: (partial: Partial<ChatQueryResponse>) => void,
+    signal?: AbortSignal
   ): Promise<ChatQueryResponse> => {
     const res = await fetch(`${API_BASE}/api/chat/query/stream`, {
       method: "POST",
+      credentials: "include",
+      signal,
       headers: { "Content-Type": "application/json", Accept: "text/event-stream", ...getAuthHeaders() },
       body: JSON.stringify({
         query,
@@ -857,7 +929,14 @@ export const chatApi = {
         use_llm: true,
       }),
     });
-    if (!res.ok || !res.body) {
+    if (!res.ok) {
+      if (res.status === 404 || res.status === 405) {
+        return chatApi.query(query, sessionId, conversationId);
+      }
+      const detail = await res.text().catch(() => res.statusText);
+      throw new Error(parseApiErrorMessage(res.status, detail, "Could not process your request."));
+    }
+    if (!res.body) {
       return chatApi.query(query, sessionId, conversationId);
     }
 
@@ -892,8 +971,9 @@ export const chatApi = {
           onPartial(parsed as Partial<ChatQueryResponse>);
         } else if (evName === "result" && parsed?.response) {
           finalResponse = parsed.response as ChatQueryResponse;
-        } else if (evName === "error" && parsed?.detail) {
-          streamError = String(parsed.detail);
+        } else if (evName === "error") {
+          const rawErr = parsed?.detail || parsed?.message || "Request could not be completed.";
+          streamError = parseApiErrorMessage(500, String(rawErr), "Request could not be completed.");
         }
       } catch {
         // ignore partial JSON noise
@@ -912,7 +992,10 @@ export const chatApi = {
         }
       }
       if (buffer.trim()) processBlock(buffer);
-    } catch (streamReadErr) {
+    } catch (streamReadErr: any) {
+      if (signal?.aborted || streamReadErr?.name === "AbortError") {
+        throw streamReadErr;
+      }
       if (streamError) {
         throw new Error(streamError);
       }
@@ -922,7 +1005,11 @@ export const chatApi = {
       try {
         return await chatApi.query(query, sessionId, conversationId);
       } catch {
-        throw streamReadErr;
+        throw new Error(
+          streamReadErr instanceof Error
+            ? parseApiErrorMessage(503, streamReadErr.message, "Connection interrupted. Please retry.")
+            : "Connection interrupted. Please retry."
+        );
       }
     }
     if (streamError) {
@@ -930,6 +1017,11 @@ export const chatApi = {
     }
     if (finalResponse) {
       return finalResponse;
+    }
+    if (signal?.aborted) {
+      const abortErr = new Error("Request cancelled.");
+      abortErr.name = "AbortError";
+      throw abortErr;
     }
     return chatApi.query(query, sessionId, conversationId);
   },
@@ -993,12 +1085,13 @@ export const chatApi = {
     form.append("use_llm", "true");
     const res = await fetch(`${API_BASE}/api/chat/documents/upload`, {
       method: "POST",
+      credentials: "include",
       headers: getAuthHeaders(),
       body: form,
     });
     if (!res.ok) {
       const detail = await res.text().catch(() => res.statusText);
-      throw new Error(`Upload failed (${res.status}): ${detail}`);
+      throw new Error(parseApiErrorMessage(res.status, detail, "Could not upload and process this document."));
     }
     return (await res.json()) as DocumentUploadResponse;
   },

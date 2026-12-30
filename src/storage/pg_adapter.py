@@ -1,16 +1,28 @@
 """PostgreSQL (Supabase) compatibility adapter & schema for StateStore."""
 from __future__ import annotations
 
+import logging
 import os
 import re
+import threading
+import time
 import weakref
 from contextlib import contextmanager
 from typing import Any, Iterator, Optional
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import psycopg
 from psycopg.rows import dict_row
-from psycopg_pool import ConnectionPool
+from psycopg_pool import ConnectionPool, PoolTimeout
+
+from src.utils.errors import (
+    DatabaseConfigError,
+    DatabaseTimeoutError,
+    DatabaseUnavailableError,
+    sanitize_error_text,
+)
+
+log = logging.getLogger("amber.db")
 
 
 def is_postgres_dsn(target: Any) -> bool:
@@ -18,6 +30,68 @@ def is_postgres_dsn(target: Any) -> bool:
         return False
     s = str(target).strip().lower()
     return s.startswith("postgresql://") or s.startswith("postgres://")
+
+
+def normalize_postgres_dsn(dsn: str) -> str:
+    """Validate PostgreSQL DSN and enforce sslmode=require for Supabase hosts when omitted."""
+    cleaned = (dsn or "").strip().strip('"').strip("'").strip()
+    if not is_postgres_dsn(cleaned):
+        raise DatabaseConfigError(
+            "DATABASE_URL must be a valid PostgreSQL URI (postgresql://...)."
+        )
+    parts = urlsplit(cleaned)
+    host = (parts.hostname or "").strip()
+    if not host:
+        raise DatabaseConfigError("DATABASE_URL is missing a valid database hostname.")
+
+    host_low = host.lower()
+    is_supabase = host_low.endswith(".supabase.co") or host_low.endswith(".pooler.supabase.com")
+    is_vercel = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
+
+    if is_vercel and host_low.startswith("db.") and host_low.endswith(".supabase.co"):
+        log.warning(
+            "DATABASE_URL uses Supabase direct host '%s' on Vercel serverless. "
+            "Supabase direct hosts are IPv6-only; switch to the IPv4 Session/Transaction Pooler URI "
+            "(aws-<n>-<region>.pooler.supabase.com:5432 or :6543 with user 'postgres.<project-ref>') to prevent DNS/PoolTimeout failures.",
+            host,
+        )
+
+    query_items = dict(parse_qsl(parts.query, keep_blank_values=True))
+    if is_supabase and "sslmode" not in query_items:
+        query_items["sslmode"] = "require"
+        new_query = urlencode(query_items)
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, ""))
+    return cleaned
+
+
+def _translate_pg_error(exc: BaseException, masked_dsn: str) -> Exception:
+    """Convert raw psycopg / pool exceptions into typed, credential-safe backend errors."""
+    if isinstance(exc, (DatabaseConfigError, DatabaseTimeoutError, DatabaseUnavailableError)):
+        return exc
+    if isinstance(exc, PoolTimeout):
+        log.error("PostgreSQL pool timeout for %s: %s", masked_dsn, sanitize_error_text(exc))
+        return DatabaseTimeoutError(
+            "Timed out waiting for a PostgreSQL connection. Verify Supabase database availability and pooler configuration."
+        )
+    if isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError)):
+        safe = sanitize_error_text(exc)
+        low = safe.lower()
+        log.error("PostgreSQL operational error for %s: %s", masked_dsn, safe)
+        if "password authentication failed" in low:
+            return DatabaseUnavailableError(
+                "Database authentication failed. Check the DATABASE_URL username and password.",
+                error_code="database_authentication_error",
+                retryable=False,
+            )
+        if any(tok in low for tok in ("failed to resolve host", "getaddrinfo", "enotfound", "tenant/user")):
+            return DatabaseUnavailableError(
+                "Cannot resolve or locate the configured Supabase PostgreSQL host. "
+                "Verify the Supabase project is active (not paused) and uses an IPv4 Pooler URI on serverless deployments."
+            )
+        return DatabaseUnavailableError(
+            "Unable to communicate with Supabase PostgreSQL. Please retry shortly."
+        )
+    return exc
 
 
 def mask_postgres_dsn(dsn: str) -> str:
@@ -969,6 +1043,13 @@ class _PgCompatConn:
         self._pool = pool
         self._conn = conn
         self._in_tx = in_tx
+        self._closed = False
+
+    def __enter__(self) -> "_PgCompatConn":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
 
     def execute(self, sql: str, params: Any = ()) -> _PgCursorWrapper:
         has_params = bool(params)
@@ -981,83 +1062,281 @@ class _PgCompatConn:
         if is_action_insert:
             rewritten = rewritten.rstrip(";") + " RETURNING log_id"
 
-        cur = self._conn.execute(rewritten, tuple(params) if params else None)
-        if is_action_insert:
-            row = cur.fetchone()
-            if row and "log_id" in row:
-                lastrowid = int(row["log_id"])
-        return _PgCursorWrapper(cur, lastrowid=lastrowid)
+        try:
+            cur = self._conn.execute(rewritten, tuple(params) if params else None)
+            if is_action_insert:
+                row = cur.fetchone()
+                if row and "log_id" in row:
+                    lastrowid = int(row["log_id"])
+            return _PgCursorWrapper(cur, lastrowid=lastrowid)
+        except (psycopg.OperationalError, psycopg.InterfaceError) as exc:
+            raise _translate_pg_error(exc, "postgresql://***") from exc
 
     def executemany(self, sql: str, params_seq: Any) -> None:
         rows = list(params_seq)
         if not rows:
             return
         rewritten = rewrite_qmark_to_pyformat(sql, escape_percent_in_literals=True).strip()
-        with self._conn.cursor() as cur:
-            cur.executemany(rewritten, rows)
+        try:
+            with self._conn.cursor() as cur:
+                cur.executemany(rewritten, rows)
+        except (psycopg.OperationalError, psycopg.InterfaceError) as exc:
+            raise _translate_pg_error(exc, "postgresql://***") from exc
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         if not self._in_tx and self._pool is not None:
-            self._pool.putconn(self._conn)
+            try:
+                self._pool.putconn(self._conn)
+            except Exception:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+
+
+class _SharedPoolEntry:
+    """Reference-counted shared ConnectionPool entry preventing duplicate pools per (dsn, schema)."""
+
+    def __init__(self, pool: ConnectionPool) -> None:
+        self.pool = pool
+        self.refcount = 0
+        self.opened = False
+        self.permanently_closed = False
+        self.lock = threading.RLock()
 
 
 class PostgresPoolAdapter:
-    """Pooled PostgreSQL backend powering StateStore against Supabase."""
+    """Pooled PostgreSQL backend powering StateStore & LangGraph checkpoints against Supabase."""
 
     _active_adapters: weakref.WeakSet["PostgresPoolAdapter"] = weakref.WeakSet()
     _initialized_schemas: set[str] = set()
+    _pool_registry_lock = threading.RLock()
+    _shared_pools: dict[tuple[str, Optional[str]], _SharedPoolEntry] = {}
 
-    def __init__(self, dsn: str, schema_name: Optional[str] = None) -> None:
-        self.dsn = dsn.strip()
+    def __init__(
+        self,
+        dsn: str,
+        schema_name: Optional[str] = None,
+        *,
+        defer_init: bool = False,
+        connect_timeout: Optional[int] = None,
+        pool_timeout: Optional[float] = None,
+        max_size: Optional[int] = None,
+    ) -> None:
+        self.dsn = normalize_postgres_dsn(dsn)
         self.schema_name: Optional[str] = schema_name.strip() if schema_name and schema_name.strip() else None
+        if self.schema_name and not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", self.schema_name):
+            raise DatabaseConfigError(f"Invalid PostgreSQL schema name: {self.schema_name}")
         self.masked_dsn = mask_postgres_dsn(self.dsn)
-        kwargs: dict[str, Any] = {
+        self._closed = False
+
+        is_test_schema = bool(self.schema_name and self.schema_name.startswith("pytest_"))
+        is_vercel = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
+        eff_connect_timeout = int(
+            connect_timeout
+            if connect_timeout is not None
+            else (os.getenv("PG_CONNECT_TIMEOUT") or (8 if is_vercel else 10))
+        )
+        eff_pool_timeout = float(
+            pool_timeout
+            if pool_timeout is not None
+            else (os.getenv("PG_POOL_TIMEOUT") or (10.0 if is_vercel else 15.0))
+        )
+        eff_max_size = int(
+            max_size
+            if max_size is not None
+            else (
+                int(os.getenv("PG_POOL_MAX_SIZE"))
+                if (os.getenv("PG_POOL_MAX_SIZE") or "").isdigit()
+                else (2 if is_test_schema else (4 if is_vercel else 6))
+            )
+        )
+        eff_min_size = 0 if is_vercel else 1
+        self._pool_timeout = eff_pool_timeout
+        self._is_shared = not is_test_schema
+        self._pool_key = (self.dsn, self.schema_name)
+
+        conn_kwargs: dict[str, Any] = {
             "row_factory": dict_row,
             "autocommit": True,
             "prepare_threshold": None,
+            "connect_timeout": eff_connect_timeout,
+            "keepalives": 1,
+            "keepalives_idle": 30,
+            "keepalives_interval": 10,
+            "keepalives_count": 3,
         }
         if self.schema_name:
-            kwargs["options"] = f"-c search_path={self.schema_name},public"
-        is_test_schema = bool(self.schema_name and self.schema_name.startswith("pytest_"))
-        is_vercel = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
-        self.pool = ConnectionPool(
-            conninfo=self.dsn,
-            min_size=1 if (is_test_schema or is_vercel) else 2,
-            max_size=2 if is_test_schema else (4 if is_vercel else 8),
-            kwargs=kwargs,
-        )
-        PostgresPoolAdapter._active_adapters.add(self)
-        self._init_schema()
+            conn_kwargs["options"] = f"-c search_path={self.schema_name},public"
 
-    def _init_schema(self) -> None:
+        def _make_pool() -> ConnectionPool:
+            return ConnectionPool(
+                conninfo=self.dsn,
+                min_size=eff_min_size,
+                max_size=max(eff_min_size, eff_max_size),
+                open=False,
+                timeout=eff_pool_timeout,
+                max_lifetime=600.0,
+                max_idle=60.0 if is_vercel else 180.0,
+                reconnect_timeout=min(15.0, max(5.0, eff_pool_timeout)),
+                check=ConnectionPool.check_connection,
+                kwargs=conn_kwargs,
+            )
+
+        if self._is_shared:
+            with PostgresPoolAdapter._pool_registry_lock:
+                entry = PostgresPoolAdapter._shared_pools.get(self._pool_key)
+                if entry is None or entry.permanently_closed or (entry.opened and entry.pool.closed):
+                    entry = _SharedPoolEntry(_make_pool())
+                    PostgresPoolAdapter._shared_pools[self._pool_key] = entry
+                entry.refcount += 1
+                self._pool_entry = entry
+                self.pool = entry.pool
+        else:
+            entry = _SharedPoolEntry(_make_pool())
+            entry.refcount = 1
+            self._pool_entry = entry
+            self.pool = entry.pool
+
+        PostgresPoolAdapter._active_adapters.add(self)
+        if not defer_init:
+            self.ensure_ready()
+
+    def _ensure_pool_open(self) -> None:
+        with self._pool_entry.lock:
+            if self._closed or self._pool_entry.permanently_closed:
+                raise DatabaseUnavailableError("PostgreSQL connection pool is closed.")
+            if not self._pool_entry.opened:
+                self.pool.open(wait=False)
+                self._pool_entry.opened = True
+            elif self.pool.closed:
+                raise DatabaseUnavailableError("PostgreSQL connection pool is closed.")
+
+    def ensure_ready(self) -> None:
+        """Open pool lazily and run idempotent schema setup once per (dsn, schema)."""
+        self._ensure_pool_open()
         schema_key = f"{self.dsn}::{self.schema_name or 'public'}"
         if not self.schema_name and schema_key in PostgresPoolAdapter._initialized_schemas:
             return
-        with self.pool.connection() as conn:
-            if self.schema_name:
-                if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", self.schema_name):
-                    raise ValueError(f"Invalid PostgreSQL schema name: {self.schema_name}")
-                conn.execute(f"CREATE SCHEMA IF NOT EXISTS {self.schema_name}")
-                conn.execute(f"SET search_path TO {self.schema_name}, public")
-            with conn.transaction():
-                conn.execute(POSTGRES_SCHEMA_SQL)
-        PostgresPoolAdapter._initialized_schemas.add(schema_key)
+        with self._pool_entry.lock:
+            if not self.schema_name and schema_key in PostgresPoolAdapter._initialized_schemas:
+                return
+            self._init_schema_with_retry(schema_key)
+
+    def _init_schema_with_retry(self, schema_key: str) -> None:
+        last_exc: Optional[BaseException] = None
+        for attempt in range(2):
+            try:
+                with self.pool.connection(timeout=self._pool_timeout) as conn:
+                    if self.schema_name:
+                        conn.execute(f"CREATE SCHEMA IF NOT EXISTS {self.schema_name}")
+                        conn.execute(f"SET search_path TO {self.schema_name}, public")
+                    with conn.transaction():
+                        conn.execute(POSTGRES_SCHEMA_SQL)
+                PostgresPoolAdapter._initialized_schemas.add(schema_key)
+                return
+            except (PoolTimeout, psycopg.OperationalError, psycopg.InterfaceError) as exc:
+                last_exc = exc
+                if attempt == 0 and isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError)):
+                    time.sleep(0.25)
+                    continue
+                break
+        assert last_exc is not None
+        raise _translate_pg_error(last_exc, self.masked_dsn) from last_exc
+
+    def health_check(self, timeout: float = 5.0) -> dict[str, Any]:
+        """Lightweight connectivity probe returning safe diagnostic state (never leaks secrets)."""
+        t0 = time.perf_counter()
+        try:
+            self._ensure_pool_open()
+            with self.pool.connection(timeout=timeout) as conn:
+                conn.execute("SELECT 1").fetchone()
+            return {
+                "connected": True,
+                "target": self.masked_dsn,
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+            }
+        except Exception as exc:
+            translated = _translate_pg_error(exc, self.masked_dsn)
+            code = getattr(translated, "error_code", "database_unavailable")
+            msg = getattr(translated, "safe_message", sanitize_error_text(translated))
+            return {
+                "connected": False,
+                "target": self.masked_dsn,
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+                "error_code": code,
+                "message": msg,
+            }
 
     def connect(self) -> _PgCompatConn:
-        raw = self.pool.getconn()
-        return _PgCompatConn(self.pool, raw, in_tx=False)
+        self.ensure_ready()
+        last_exc: Optional[BaseException] = None
+        for attempt in range(2):
+            try:
+                raw = self.pool.getconn(timeout=self._pool_timeout)
+                return _PgCompatConn(self.pool, raw, in_tx=False)
+            except (PoolTimeout, psycopg.OperationalError, psycopg.InterfaceError) as exc:
+                last_exc = exc
+                if attempt == 0 and isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError)):
+                    time.sleep(0.2)
+                    continue
+                break
+        assert last_exc is not None
+        raise _translate_pg_error(last_exc, self.masked_dsn) from last_exc
 
     @contextmanager
     def transaction(self, immediate: bool = False) -> Iterator[_PgCompatConn]:
-        with self.pool.connection() as raw:
-            with raw.transaction():
-                if immediate:
-                    raw.execute("SELECT pg_advisory_xact_lock(7042026)")
-                yield _PgCompatConn(None, raw, in_tx=True)
+        self.ensure_ready()
+        try:
+            with self.pool.connection(timeout=self._pool_timeout) as raw:
+                with raw.transaction():
+                    if immediate:
+                        raw.execute("SELECT pg_advisory_xact_lock(7042026)")
+                    yield _PgCompatConn(None, raw, in_tx=True)
+        except (PoolTimeout, psycopg.OperationalError, psycopg.InterfaceError) as exc:
+            raise _translate_pg_error(exc, self.masked_dsn) from exc
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._is_shared:
+            with PostgresPoolAdapter._pool_registry_lock:
+                self._pool_entry.refcount = max(0, self._pool_entry.refcount - 1)
+                if self._pool_entry.refcount == 0:
+                    self._pool_entry.permanently_closed = True
+                    PostgresPoolAdapter._shared_pools.pop(self._pool_key, None)
+                    try:
+                        if self._pool_entry.opened and not self.pool.closed:
+                            self.pool.close()
+                    except Exception:
+                        pass
+        else:
+            self._pool_entry.permanently_closed = True
+            try:
+                if self._pool_entry.opened and not self.pool.closed:
+                    self.pool.close()
+            except Exception:
+                pass
+
+
+def close_all_pools() -> None:
+    """Deterministically close all active shared and standalone PostgreSQL pools on server shutdown."""
+    with PostgresPoolAdapter._pool_registry_lock:
+        for entry in list(PostgresPoolAdapter._shared_pools.values()):
+            try:
+                if not entry.pool.closed:
+                    entry.pool.close()
+            except Exception:
+                pass
+        PostgresPoolAdapter._shared_pools.clear()
+    for adapter in list(PostgresPoolAdapter._active_adapters):
         try:
-            self.pool.close()
+            if not adapter.pool.closed:
+                adapter.pool.close()
         except Exception:
             pass
 

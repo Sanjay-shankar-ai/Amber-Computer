@@ -242,41 +242,113 @@ export function MemorySections({
           </div>
         ) : (
           <div className="space-y-2">
-            {memory.documents.map((doc) => (
-              <div
-                key={doc.doc_id}
-                className="rounded-card border border-sand border-l-[3px] border-l-gold bg-white p-2.5 shadow-soft text-xs space-y-1.5"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <FileText className="h-3.5 w-3.5 shrink-0 text-gold-ink" />
-                    <div className="min-w-0">
-                      <p className="font-semibold text-navy truncate">{doc.filename}</p>
-                      <p className="text-[10px] text-ink-muted">
-                        {doc.file_type.toUpperCase()} · {doc.page_count}p ·{" "}
-                        {doc.vendor_contacts.length} vendor(s)
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => onDeleteDoc(doc.doc_id)}
-                    aria-label={`Remove ${doc.filename} from memory`}
-                    className="rounded p-1 text-ink-muted hover:bg-status-risk-bg hover:text-status-risk cursor-pointer"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                  </button>
-                </div>
-                <p className="text-[11px] text-ink leading-snug line-clamp-3">{doc.summary}</p>
-                <button
-                  type="button"
-                  onClick={() => onAskAboutDoc(doc.filename)}
-                  className="text-[11px] font-semibold text-navy hover:text-gold-ink cursor-pointer"
+            {memory.documents.map((doc) => {
+              const revSource = `${doc.filename} ${doc.summary} ${(doc.structured_facts || []).join(" ")}`;
+              const revMatch = revSource.match(/\b(?:Rev(?:ision)?\.?\s*[A-Z0-9.-]+|v\d+(?:\.\d+)+)\b/i);
+              const extractedRevision = revMatch ? revMatch[0] : null;
+              const isExtracted = Boolean(
+                (doc.summary && doc.summary.trim().length > 12) ||
+                (doc.structured_facts && doc.structured_facts.length > 0) ||
+                (doc.vendor_contacts && doc.vendor_contacts.length > 0)
+              );
+              const hasContacts = doc.vendor_contacts && doc.vendor_contacts.length > 0;
+              return (
+                <div
+                  key={doc.doc_id}
+                  className="rounded-card border border-sand border-l-[3px] border-l-gold bg-white p-2.5 shadow-soft text-xs space-y-2"
                 >
-                  Ask Amber about this doc →
-                </button>
-              </div>
-            ))}
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-1.5 min-w-0">
+                      <FileText className="mt-0.5 h-3.5 w-3.5 shrink-0 text-gold-ink" />
+                      <div className="min-w-0 space-y-1">
+                        <p className="font-semibold text-navy truncate" title={doc.filename}>
+                          {doc.filename}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                          <span className="rounded bg-beige px-1.5 py-px font-mono font-semibold text-navy">
+                            {doc.file_type.toUpperCase()}
+                          </span>
+                          <span className="text-ink-muted">
+                            {doc.page_count} {doc.page_count === 1 ? "page" : "pages"}
+                          </span>
+                          {extractedRevision && (
+                            <span className="rounded bg-paper border border-sand px-1.5 py-px font-mono text-navy">
+                              {extractedRevision}
+                            </span>
+                          )}
+                          <span
+                            className={
+                              isExtracted
+                                ? "rounded-full bg-status-success-bg px-1.5 py-px font-medium text-status-success"
+                                : "rounded-full bg-status-warning-bg px-1.5 py-px font-medium text-status-warning-ink"
+                            }
+                          >
+                            {isExtracted ? "Verified Extract" : "Needs Review"}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onDeleteDoc(doc.doc_id)}
+                      aria-label={`Remove ${doc.filename} from memory`}
+                      className="rounded p-1 text-ink-muted hover:bg-status-risk-bg hover:text-status-risk cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
+
+                  {doc.summary && (
+                    <p className="text-[11px] text-ink leading-snug line-clamp-3 break-words">
+                      {doc.summary}
+                    </p>
+                  )}
+
+                  {doc.structured_facts && doc.structured_facts.length > 0 && (
+                    <ul className="space-y-0.5 rounded bg-paper/90 border border-sand/60 px-2 py-1.5 text-[10.5px] text-ink">
+                      {doc.structured_facts.slice(0, 3).map((fact, fidx) => (
+                        <li key={fidx} className="flex items-start gap-1.5 leading-snug break-words">
+                          <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-gold" aria-hidden="true" />
+                          <span>{fact}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  {!hasContacts && (
+                    <p className="text-[10px] text-ink-muted italic">
+                      No supplier email or phone contact detected in this file.
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 border-t border-sand/60">
+                    <SourceChip
+                      citation={{
+                        id: `doc-${doc.doc_id}`,
+                        source_type:
+                          doc.file_type.toLowerCase() === "csv"
+                            ? "csv"
+                            : doc.file_type.toLowerCase() === "json"
+                            ? "json"
+                            : "pdf",
+                        document: `uploads/${doc.doc_id}`,
+                        locator: doc.page_count > 1 ? `${doc.filename} (${doc.page_count} pages)` : doc.filename,
+                        excerpt: doc.summary || "",
+                        verified: isExtracted,
+                      }}
+                      compact
+                    />
+                    <button
+                      type="button"
+                      onClick={() => onAskAboutDoc(doc.filename)}
+                      className="text-[11px] font-semibold text-navy hover:text-gold-ink cursor-pointer"
+                    >
+                      Ask Amber →
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

@@ -382,49 +382,53 @@ def evaluate_sourcing_request(
             sid = cand["sku_id"]
             basis_tag = "excl. GST" if req_eff.budget_excludes_tax else "incl. GST"
             cmp_inr = _compared_cost_value(cand)
+            has_multi = len(feasible_sorted) > 1
             if sid == best_overall["sku_id"]:
-                roles.append("Best Overall Choice")
-                reasons.append(f"Highest balanced score ({cand['weighted_score']}/100)")
-            if sid == cheapest["sku_id"]:
-                roles.append("Most Economical Feasible Choice")
+                roles.append("Best Balanced Option" if has_multi else "Recommended Feasible Option")
+                reasons.append(
+                    f"Best balance of technical compliance, landed cost ({format_inr(cmp_inr)} {basis_tag}), "
+                    f"delivery ({format_indian_date(cand['delivery']['estimated_delivery_date'])}), and {cand['on_time_delivery_pct']}% on-time history"
+                )
+            if has_multi and sid == cheapest["sku_id"]:
+                roles.append("Most Economical Option")
                 sav = cand["cost"].get("savings_vs_highest_inr") or 0
                 reasons.append(
                     f"Lowest compliant cost at {format_inr(cmp_inr)} ({basis_tag}; {format_inr(cand['cost']['total_landed_cost_inr'])} incl. GST)"
-                    + (f" — saves {format_inr(sav)} vs highest feasible option" if sav > 0 else "")
+                    + (f" — {format_inr(sav)} below highest feasible option" if sav > 0 else "")
                 )
-            if sid == fastest["sku_id"] and sid != best_overall["sku_id"]:
-                roles.append("Fastest Feasible Delivery")
+            if has_multi and sid == fastest["sku_id"] and sid != best_overall["sku_id"]:
+                roles.append("Fastest Feasible Option")
                 reasons.append(f"Earliest estimated delivery by {format_indian_date(cand['delivery']['estimated_delivery_date'])}")
-            elif sid == fastest["sku_id"] and sid == most_reliable["sku_id"]:
-                roles.append("Fastest Delivery & Highest Reliability")
-                reasons.append(f"Fastest arrival ({format_indian_date(cand['delivery']['estimated_delivery_date'])}) + top {cand['on_time_delivery_pct']}% on-time history")
-            if sid == most_reliable["sku_id"] and "Highest Reliability" not in " ".join(roles) and "Fastest Delivery & Highest Reliability" not in roles:
+            elif has_multi and sid == fastest["sku_id"] and sid == most_reliable["sku_id"]:
+                roles.append("Fastest Feasible Option")
+                reasons.append(f"Earliest arrival ({format_indian_date(cand['delivery']['estimated_delivery_date'])}) with {cand['on_time_delivery_pct']}% on-time history")
+            if has_multi and sid == most_reliable["sku_id"] and "Highest Delivery Reliability" not in " ".join(roles) and "Fastest Feasible Option" not in roles:
                 if sid != best_overall["sku_id"]:
                     roles.append("Highest Delivery Reliability")
                     reasons.append(f"Strongest {cand['on_time_delivery_pct']}% on-time delivery & {cand['quality_acceptance_pct']}% QC acceptance")
-            if best_alt and sid == best_alt["sku_id"] and "Best Overall Choice" not in roles:
-                roles.append("Best Compatible Alternative")
+            if best_alt and sid == best_alt["sku_id"] and not any("Best Balanced" in r or "Recommended Feasible" in r for r in roles):
+                roles.append("Compatible Alternative")
                 reasons.append("Compatible alternate specification meeting project intent")
 
             if not roles:
                 roles.append("Qualified Feasible Option")
                 reasons.append(f"Meets all mandatory constraints ({format_inr(cmp_inr)} {basis_tag})")
 
-            if "Best Overall Choice" in roles and "Most Economical Feasible Choice" in roles:
-                title = "Best Overall & Most Economical Choice"
+            if "Best Balanced Option" in roles and "Most Economical Option" in roles:
+                title = "Best Balanced & Most Economical"
                 opt_type = "BEST_OVERALL"
-            elif roles == ["Fastest Feasible Delivery"] and sid == most_reliable["sku_id"]:
-                title = "Fastest Delivery & Highest Reliability"
+            elif "Best Balanced Option" in roles and "Fastest Feasible Option" in roles:
+                title = "Best Balanced & Fastest Feasible"
                 opt_type = "FASTEST_LOWEST_RISK"
             else:
                 title = " & ".join(roles[:2])
-                opt_type = "MOST_ECONOMICAL" if "Most Economical Feasible Choice" in roles else ("FASTEST_DELIVERY" if "Fastest Feasible Delivery" in roles else ("HIGHEST_RELIABILITY" if "Highest Delivery Reliability" in roles else "BEST_OVERALL"))
+                opt_type = "MOST_ECONOMICAL" if "Most Economical Option" in roles else ("FASTEST_DELIVERY" if "Fastest Feasible Option" in roles else ("HIGHEST_RELIABILITY" if "Highest Delivery Reliability" in roles else "BEST_OVERALL"))
 
             options.append({
                 "option_type": opt_type,
                 "won_categories": roles,
                 "title": title,
-                "rationale": f"{'; '.join(reasons)} · {cand['spec_match']['classification_label']} ({cand['on_time_delivery_pct']}% on-time).",
+                "rationale": f"{'; '.join(reasons)} · {cand['spec_match']['classification_label']}.",
                 "candidate": cand,
             })
 
@@ -537,9 +541,10 @@ def format_sourcing_markdown(eval_res: dict[str, Any]) -> str:
                 if c_cost.get("remaining_budget_inr") is not None
                 else ""
             )
+            certainty_lbl = "Confirmed Quote" if c_cost.get("price_certainty") == "CONFIRMED_QUOTATION" else "Catalog Estimate"
             lines.append(
                 f"- **{opt['title']} — {c['vendor_name']} (`{c['sku_id']}`)**: "
-                f"Score **{c['weighted_score']}/100** · {c['spec_match']['classification_label']} · "
+                f"{c['spec_match']['classification_label']} · {certainty_lbl} · "
                 f"Excl. GST: **{format_inr(c_cost['pre_tax_total_inr'])}** · Incl. GST Landed: **{format_inr(c_cost['total_landed_cost_inr'])}**{rem_b} · "
                 f"Delivery: **{format_indian_date(c['delivery']['estimated_delivery_date'])}** (`{c['delivery']['delivery_confidence']}`) · "
                 f"On-time: {c['on_time_delivery_pct']}%\n"

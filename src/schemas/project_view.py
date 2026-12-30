@@ -40,6 +40,9 @@ class ProjectSummaryResponse(BaseModel):
     pending_approvals_count: int = 0
     delayed_items_count: int = 0
     gst_note: str = "All amounts in ₹ (excl. GST)"
+    is_empty_workspace: bool = False
+    organization_id: Optional[str] = None
+    workspace_id: Optional[str] = None
 
 
 class FloorProductSummary(BaseModel):

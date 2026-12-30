@@ -237,6 +237,35 @@ def make_router_node(deps: OrchestratorDeps):
                 kind = s["step_kind"]
 
                 if kind == "side_effect":
+                    # Block dependent irreversible actions whenever an unresolved material specialist contradiction exists
+                    unresolved_conflicts = [
+                        d for d in deps.store.get_disagreements(job_id) if d.status == "ESCALATED_TO_HUMAN"
+                    ]
+                    if unresolved_conflicts:
+                        c0 = unresolved_conflicts[0]
+                        return {
+                            "active_step_id": sid,
+                            "active_conflict_ids": [d.conflict_id for d in unresolved_conflicts],
+                            "active_route": "approval_gate",
+                            "pending_interrupt_reason": "specialist_conflict",
+                            "pending_interrupt_payload": {
+                                "step_id": sid,
+                                "conflict_id": c0.conflict_id,
+                                "summary": (
+                                    f"Blocked irreversible action '{s['target_name']}' pending resolution of "
+                                    f"unresolved contradiction on {c0.entity_id} ({c0.specialist_a} vs {c0.specialist_b})."
+                                ),
+                                "proposed_action": {
+                                    "type": "resolve_specialist_conflict_before_side_effect",
+                                    "blocked_action": s["target_name"],
+                                    "conflicts": [d.model_dump() for d in unresolved_conflicts],
+                                },
+                                "confidence": 0.50,
+                                "citations": [c.model_dump() for c in (c0.sources_a + c0.sources_b)][:8],
+                            },
+                            "state_digest": deps.store.build_state_digest(job_id),
+                        }
+
                     hydrated = _hydrate_side_effect_inputs(s, steps, deps, as_of_date)
                     # Validate required action parameters before requesting human execution approval
                     missing_params: list[str] = []

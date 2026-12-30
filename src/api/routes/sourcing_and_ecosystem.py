@@ -5,13 +5,17 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from pydantic import BaseModel, Field
+from starlette.requests import Request
 
 from src.api.starlette_router import APIRouter, Header, HTTPException, Query
+from src.auth.security import require_verified_user_id
+from src.auth.tenant import get_current_tenant_context, is_demo_project_alpha_context
 from src.config import Settings
 from src.data.ecosystem_validator import validate_ecosystem_bundle
 from src.sourcing.decision_engine import evaluate_sourcing_request, format_sourcing_markdown
 from src.sourcing.requirement_parser import PurchaseRequirement, parse_purchase_requirement
 from src.storage.ecosystem_store import EcosystemStore
+from src.storage.security_audit import record_security_audit
 
 
 class SourcingEvaluateRequest(BaseModel):
@@ -141,20 +145,23 @@ def build_sourcing_and_ecosystem_router(runtime: Any, cfg: Settings) -> APIRoute
             orchestrator=runtime.orchestrator,
         )
 
-    def _resolve_uid(authorization: Optional[str], x_user_id: Optional[str], explicit: Optional[str] = None) -> str:
-        if authorization and authorization.lower().startswith("bearer "):
-            tok = authorization.split(" ", 1)[1].strip()
-            usr = runtime.orchestrator.store.get_user_by_token(tok)
-            if usr and usr.get("user_id"):
-                return str(usr["user_id"])
-        if x_user_id and x_user_id.strip():
-            return x_user_id.strip()
-        if explicit and explicit.strip():
-            return explicit.strip()
-        return "guest"
+    def _resolve_uid(request: Request) -> str:
+        """Derive caller identity strictly from cryptographically verified request principal."""
+        return require_verified_user_id(request, runtime, cfg)
 
     @router.get("/api/ecosystem/client-dashboard")
     def get_client_dashboard() -> dict[str, Any]:
+        ctx = get_current_tenant_context()
+        if ctx is not None and not is_demo_project_alpha_context(ctx):
+            return {
+                "workspace_id": ctx.workspace_id,
+                "project_id": ctx.project_id,
+                "is_empty_workspace": True,
+                "summary": {"total_materials": 0, "total_vendors": 0, "open_rfqs": 0, "active_pos": 0},
+                "departments": [],
+                "warehouses": [],
+                "recent_orders": [],
+            }
         with runtime._lock:
             return _eco().get_client_dashboard_metrics()
 
@@ -163,6 +170,9 @@ def build_sourcing_and_ecosystem_router(runtime: Any, cfg: Settings) -> APIRoute
         category: Optional[str] = Query(default=None),
         search: Optional[str] = Query(default=None),
     ) -> dict[str, Any]:
+        ctx = get_current_tenant_context()
+        if ctx is not None and not is_demo_project_alpha_context(ctx):
+            return {"count": 0, "materials": [], "is_empty_workspace": True}
         items = _eco().list_materials(category=category, search=search)
         return {"count": len(items), "materials": items}
 
@@ -173,6 +183,9 @@ def build_sourcing_and_ecosystem_router(runtime: Any, cfg: Settings) -> APIRoute
         vendor_id: Optional[str] = Query(default=None),
         query: Optional[str] = Query(default=None),
     ) -> dict[str, Any]:
+        ctx = get_current_tenant_context()
+        if ctx is not None and not is_demo_project_alpha_context(ctx):
+            return {"count": 0, "catalog": [], "is_empty_workspace": True}
         items = _eco().list_catalog(category=category, material_id=material_id, vendor_id=vendor_id, query=query)
         return {"count": len(items), "catalog": items}
 
@@ -191,10 +204,9 @@ def build_sourcing_and_ecosystem_router(runtime: Any, cfg: Settings) -> APIRoute
     @router.post("/api/sourcing/evaluate")
     def evaluate_sourcing(
         req: SourcingEvaluateRequest,
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
+        request: Request,
     ) -> dict[str, Any]:
-        uid = _resolve_uid(authorization, x_user_id, req.user_id)
+        uid = _resolve_uid(request)
         if req.requirement:
             parsed = PurchaseRequirement.model_validate(req.requirement)
             if req.query:
@@ -220,10 +232,9 @@ def build_sourcing_and_ecosystem_router(runtime: Any, cfg: Settings) -> APIRoute
     @router.post("/api/sourcing/rfq")
     def create_rfq(
         req: CreateRfqFromSourcingRequest,
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
+        request: Request,
     ) -> dict[str, Any]:
-        uid = _resolve_uid(authorization, x_user_id, req.user_id)
+        uid = _resolve_uid(request)
         with runtime._lock:
             return _eco().create_sourcing_rfq(
                 material_id=req.material_id,
@@ -238,14 +249,16 @@ def build_sourcing_and_ecosystem_router(runtime: Any, cfg: Settings) -> APIRoute
     @router.post("/api/sourcing/purchase-order")
     def create_po(
         req: CreatePoFromSourcingRequest,
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
+        request: Request,
     ) -> dict[str, Any]:
         if not req.confirmed:
             raise HTTPException(status_code=400, detail="Explicit user confirmation (`confirmed=true`) is required before creating a Purchase Order.")
-        uid = _resolve_uid(authorization, x_user_id, req.user_id)
+        uid = _resolve_uid(request)
+        ctx = get_current_tenant_context()
+        if ctx is not None and not is_demo_project_alpha_context(ctx):
+            raise HTTPException(status_code=400, detail="No registered supplier catalog SKU exists in this organization workspace yet.")
         with runtime._lock:
-            return _eco().create_idempotent_po(
+            res = _eco().create_idempotent_po(
                 user_id=uid,
                 vendor_id=req.vendor_id,
                 material_id=req.material_id,
@@ -259,6 +272,20 @@ def build_sourcing_and_ecosystem_router(runtime: Any, cfg: Settings) -> APIRoute
                 rfq_id=req.rfq_id,
                 quote_id=req.quote_id,
             )
+            record_security_audit(
+                runtime.orchestrator.store,
+                action="procurement.po_confirm",
+                outcome="SUCCESS",
+                actor_user_id=uid,
+                actor_roles=(ctx.verified_roles if ctx else ()),
+                organization_id=(ctx.organization_id if ctx else None),
+                workspace_id=(ctx.workspace_id if ctx else None),
+                project_id=(ctx.project_id if ctx else None),
+                resource_type="purchase_order",
+                resource_id=str(res.get("po_id") or ""),
+                metadata={"vendor_id": req.vendor_id, "sku_id": req.sku_id, "quantity": req.quantity},
+            )
+            return res
 
     @router.get("/api/ecosystem/vendor-dashboard")
     def get_vendor_dashboard(
@@ -331,8 +358,7 @@ def build_sourcing_and_ecosystem_router(runtime: Any, cfg: Settings) -> APIRoute
     @router.post("/api/chat/sourcing/prepare-rfq")
     def prepare_chat_rfq(
         req: ChatSourcingActionRequest,
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
+        request: Request,
         x_vendor_id: Optional[str] = Header(default=None),
     ) -> dict[str, Any]:
         import uuid
@@ -343,7 +369,7 @@ def build_sourcing_and_ecosystem_router(runtime: Any, cfg: Settings) -> APIRoute
         from src.sourcing.chat_handler import _effective_sourcing_date, build_rfq_approval_draft
         from src.utils.formatting import format_indian_date
 
-        uid = _resolve_uid(authorization, x_user_id)
+        uid = _resolve_uid(request)
         mem = _verify_client_conv(uid, req.conversation_id, x_vendor_id)
         with runtime._lock:
             eco = _eco()
@@ -447,8 +473,7 @@ def build_sourcing_and_ecosystem_router(runtime: Any, cfg: Settings) -> APIRoute
     @router.post("/api/chat/sourcing/prepare-po")
     def prepare_chat_po(
         req: ChatSourcingActionRequest,
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
+        request: Request,
         x_vendor_id: Optional[str] = Header(default=None),
     ) -> dict[str, Any]:
         import uuid
@@ -462,7 +487,7 @@ def build_sourcing_and_ecosystem_router(runtime: Any, cfg: Settings) -> APIRoute
         from src.sourcing.spec_matcher import match_sku_specifications
         from src.utils.formatting import format_indian_date, format_inr
 
-        uid = _resolve_uid(authorization, x_user_id)
+        uid = _resolve_uid(request)
         mem = _verify_client_conv(uid, req.conversation_id, x_vendor_id)
         with runtime._lock:
             eco = _eco()
@@ -597,8 +622,7 @@ def build_sourcing_and_ecosystem_router(runtime: Any, cfg: Settings) -> APIRoute
     @router.post("/api/chat/sourcing/confirm-po")
     def confirm_chat_po(
         req: ChatSourcingActionRequest,
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
+        request: Request,
         x_vendor_id: Optional[str] = Header(default=None),
     ) -> dict[str, Any]:
         import uuid
@@ -612,7 +636,7 @@ def build_sourcing_and_ecosystem_router(runtime: Any, cfg: Settings) -> APIRoute
 
         if not req.confirmed:
             raise HTTPException(status_code=400, detail="Explicit user approval (`confirmed=true`) is required to issue a Purchase Order.")
-        uid = _resolve_uid(authorization, x_user_id)
+        uid = _resolve_uid(request)
         mem = _verify_client_conv(uid, req.conversation_id, x_vendor_id)
         with runtime._lock:
             eco = _eco()

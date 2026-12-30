@@ -3,17 +3,17 @@ from __future__ import annotations
 
 # (input_usd_per_1m, output_usd_per_1m)
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
-    # Google Gemini
-    "gemini-4-neon": (2.50, 12.00),
-    "gemini-4-argon": (1.50, 8.00),
-    "gemini-4-carbon": (1.25, 6.00),
-    "gemini-4-hydrogen": (0.40, 1.60),
-    "gemini-3.8-flash": (0.30, 1.20),
-    "gemini-3.7-flash": (0.25, 1.00),
-    "gemini-3.6-flash": (0.20, 0.80),
-    "gemini-3.5-flash": (0.20, 0.80),
-    "gemini-3.5-flash-lite": (0.075, 0.30),
-    "gemini-3.1-flash-lite": (0.075, 0.30),
+    # Google Gemini (documented 2026 standard API rates)
+    "gemini-4-carbon": (4.00, 20.00),
+    "gemini-4-argon": (4.00, 20.00),
+    "gemini-4-neon": (3.00, 15.00),
+    "gemini-4-hydrogen": (1.50, 7.50),
+    "gemini-3.8-flash": (0.75, 3.75),
+    "gemini-3.7-flash": (0.50, 2.50),
+    "gemini-3.6-flash": (0.40, 2.00),
+    "gemini-3.5-flash": (0.35, 1.75),
+    "gemini-3.5-flash-lite": (0.30, 2.50),
+    "gemini-3.1-flash-lite": (0.25, 1.50),
     "gemini-2.5-pro": (1.25, 10.00),
     "gemini-2.5-flash": (0.15, 0.60),
     "gemini-2.5-flash-lite": (0.10, 0.40),
@@ -21,7 +21,9 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "gemini-2.0-flash-lite": (0.075, 0.30),
     "gemini-1.5-pro": (1.25, 5.00),
     "gemini-1.5-flash": (0.075, 0.30),
-    # OpenAI & Groq Open-Weight
+    # Groq Production & OpenAI Open-Weight
+    "llama-3.1-8b-instant": (0.05, 0.08),
+    "llama-3.3-70b-versatile": (0.59, 0.79),
     "gpt-oss-120b": (0.15, 0.75),
     "gpt-oss-20b": (0.10, 0.50),
     "gpt-4.1": (2.00, 8.00),

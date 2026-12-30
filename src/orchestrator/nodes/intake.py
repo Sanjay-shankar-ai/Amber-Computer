@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 from langchain_core.messages import AIMessage, RemoveMessage
 
+from src.auth.tenant import get_current_tenant_context, revalidate_workflow_authorization
 from src.orchestrator.state import AgentState, OrchestratorDeps
 
 
@@ -94,6 +95,11 @@ def make_intake_node(deps: OrchestratorDeps):
         if not job:
             raise ValueError(f"Job {job_id} does not exist in PostgreSQL state store.")
 
+        # Re-assert verified tenant execution context on every graph entry (LLM outputs can never override it)
+        ctx = get_current_tenant_context()
+        if ctx is not None:
+            revalidate_workflow_authorization(job, ctx)
+
         unprocessed_events = deps.store.get_events(job_id, status="RECEIVED")
         pending_event_ids = [e["event_id"] for e in unprocessed_events]
         digest = deps.store.build_state_digest(job_id)
@@ -101,6 +107,7 @@ def make_intake_node(deps: OrchestratorDeps):
 
         # Bound conversation memory to max_chat_messages; PostgreSQL holds full truth
         updates: dict[str, Any] = {
+            "workflow_id": job_id,
             "objective": job["objective"],
             "current_sim_day": int(job["current_sim_day"]),
             "as_of_date": job["as_of_date"],
@@ -110,6 +117,13 @@ def make_intake_node(deps: OrchestratorDeps):
             "state_digest": digest,
             "pending_event_ids": pending_event_ids,
         }
+        if ctx is not None:
+            updates.update(
+                ctx.with_execution_ids(
+                    conversation_id=state.get("conversation_id"),
+                    workflow_id=job_id,
+                ).to_agent_state_dict()
+            )
 
         msgs = list(state.get("messages") or [])
         max_msgs = deps.settings.max_chat_messages

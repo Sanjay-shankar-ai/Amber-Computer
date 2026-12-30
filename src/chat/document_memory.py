@@ -21,6 +21,7 @@ from src.llm.prompt_templates import (
     DOCUMENT_MEMORY_SYSTEM_PROMPT,
     render_document_memory_user_prompt,
 )
+from src.llm.routing import select_document_extraction_decision
 from src.schemas.chat import (
     DocumentMemoryExtraction,
     ExtractedVendorContact,
@@ -527,20 +528,31 @@ class DocumentMemoryService:
 
         extraction: Optional[DocumentMemoryExtraction] = None
         if use_llm and self.llm is not None and len(raw_text) >= 15:
+            doc_route = select_document_extraction_decision(
+                filename=orig_name,
+                file_type=ext.upper(),
+                page_count=page_count,
+                raw_text=raw_text,
+            )
             try:
-                extraction = self.llm.call_structured(
-                    schema=DocumentMemoryExtraction,
-                    system_prompt=DOCUMENT_MEMORY_SYSTEM_PROMPT,
-                    user_prompt=render_document_memory_user_prompt(
+                doc_kwargs: dict[str, Any] = {
+                    "schema": DocumentMemoryExtraction,
+                    "system_prompt": DOCUMENT_MEMORY_SYSTEM_PROMPT,
+                    "user_prompt": render_document_memory_user_prompt(
                         filename=orig_name,
                         file_type=ext.upper(),
                         document_text=raw_text,
+                        max_chars=16000 if doc_route.tier == "medium" else 8000,
                     ),
-                    tier="cheap",
-                    job_id=session_id,
-                    node_name="document_memory_extractor",
-                    temperature=0.0,
-                )
+                    "tier": doc_route.tier,
+                    "job_id": session_id,
+                    "node_name": "document_memory_extractor",
+                    "temperature": 0.0,
+                }
+                if hasattr(self.llm, "route_for_tier"):
+                    doc_kwargs["role"] = doc_route.role
+                    doc_kwargs["allow_escalation"] = (doc_route.tier == "low")
+                extraction = self.llm.call_structured(**doc_kwargs)
             except Exception:
                 extraction = None
 

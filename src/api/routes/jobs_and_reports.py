@@ -15,8 +15,11 @@ from src.api.starlette_router import (
     StreamingResponse,
 )
 from pydantic import BaseModel, Field
+from starlette.requests import Request
 
 from scripts.generate_data import generate_dataset
+from src.auth.security import require_request_principal
+from src.auth.tenant import get_current_tenant_context, is_demo_project_alpha_context
 from src.config import Settings
 from src.reports.bid_report_renderer import render_bid_comparison_docx, render_bid_comparison_pdf
 from src.reports.service import ExecutiveReportService
@@ -53,16 +56,20 @@ def build_jobs_and_reports_router(
     router = APIRouter()
 
     @router.get("/api/health")
-    def health() -> dict[str, Any]:
-        return {
-            "status": "ok",
+    def health() -> JSONResponse:
+        db_health = runtime.orchestrator.store.pg_adapter.health_check(timeout=4.0)
+        connected = bool(db_health.get("connected"))
+        payload = {
+            "status": "ok" if connected else "degraded",
             "llm_provider": cfg.llm_provider,
             "strong_model": cfg.strong_model,
             "cheap_model": cfg.cheap_model,
             "confidence_threshold": cfg.confidence_threshold,
             "mcp_transport": cfg.mcp_transport,
             "specialists": [m.specialist_id for m in runtime.orchestrator.registry.list_manifests()],
+            "database": db_health,
         }
+        return JSONResponse(payload, status_code=200 if connected else 503)
 
     @router.get("/api/manifests")
     def list_manifests() -> list[dict[str, Any]]:
@@ -75,19 +82,26 @@ def build_jobs_and_reports_router(
 
     @router.get("/api/jobs")
     def list_jobs() -> list[dict[str, Any]]:
-        return runtime.orchestrator.store.list_jobs()
+        all_jobs = runtime.orchestrator.store.list_jobs()
+        ctx = get_current_tenant_context()
+        if ctx is None:
+            return all_jobs
+        if is_demo_project_alpha_context(ctx):
+            return [
+                j
+                for j in all_jobs
+                if not j.get("workspace_id") or str(j.get("workspace_id")) in ("WS-DEMO-ALPHA", "PRJ-ALPHA-DC")
+            ]
+        return [j for j in all_jobs if str(j.get("workspace_id") or "") == ctx.workspace_id]
 
     @router.post("/api/jobs")
     def start_job(req: StartJobRequest) -> dict[str, Any]:
-        try:
-            with runtime._lock:
-                return runtime.orchestrator.start_job(
-                    req.objective,
-                    job_id=req.job_id,
-                    confidence_threshold=req.confidence_threshold,
-                )
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc))
+        with runtime._lock:
+            return runtime.orchestrator.start_job(
+                req.objective,
+                job_id=req.job_id,
+                confidence_threshold=req.confidence_threshold,
+            )
 
     @router.get("/api/jobs/{job_id}")
     def get_job(job_id: str) -> dict[str, Any]:
@@ -103,8 +117,6 @@ def build_jobs_and_reports_router(
                 return runtime.orchestrator.resolve_approval(job_id, approval_id, decision)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc))
 
     @router.post("/api/jobs/{job_id}/advance-day")
     def advance_day(job_id: str, req: AdvanceDayRequest) -> dict[str, Any]:
@@ -123,32 +135,25 @@ def build_jobs_and_reports_router(
                 }
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc))
 
     @router.post("/api/jobs/{job_id}/simulate-restart")
     def simulate_restart(job_id: str) -> dict[str, Any]:
-        """Destroy the in-memory orchestrator & checkpointer handle, cold-boot from SQLite, and resume."""
-        try:
-            orch = runtime.cold_restart()
-            with runtime._lock:
-                job = orch.store.get_job(job_id)
-                if not job:
-                    raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
-                orch.logger.log(
-                    job_id=job_id,
-                    simulated_day=int(job["current_sim_day"]),
-                    actor="operator",
-                    action_type="forced_restart",
-                    status="EXECUTED",
-                    request={"job_id": job_id},
-                    response={"message": "Manual cold restart completed; resuming from SQLite"},
-                )
-                return orch.resume_job(job_id)
-        except HTTPException:
-            raise
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc))
+        """Destroy the in-memory orchestrator & checkpointer handle, cold-boot from PostgreSQL, and resume."""
+        orch = runtime.cold_restart()
+        with runtime._lock:
+            job = orch.store.get_job(job_id)
+            if not job:
+                raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+            orch.logger.log(
+                job_id=job_id,
+                simulated_day=int(job["current_sim_day"]),
+                actor="operator",
+                action_type="forced_restart",
+                status="EXECUTED",
+                request={"job_id": job_id},
+                response={"message": "Manual cold restart completed; resuming from PostgreSQL"},
+            )
+            return orch.resume_job(job_id)
 
     @router.post("/api/jobs/{job_id}/resume")
     def resume_job(job_id: str) -> dict[str, Any]:
@@ -226,7 +231,14 @@ def build_jobs_and_reports_router(
         state_hash: Optional[str] = None,
         report_type: Literal["project", "bids"] = "project",
     ) -> Response:
-        snap = None if job_id.lower() in ("sample", "baseline", "project-alpha") else get_job(job_id)
+        ctx = get_current_tenant_context()
+        is_baseline = job_id.lower() in ("sample", "baseline", "project-alpha")
+        if is_baseline and ctx is not None and not is_demo_project_alpha_context(ctx):
+            raise HTTPException(
+                status_code=403,
+                detail="Access denied: Project Alpha demonstration reports are not available inside a non-demo organization workspace.",
+            )
+        snap = None if is_baseline else get_job(job_id)
         service = ExecutiveReportService(
             data_dir=cfg.data_dir,
             store=runtime.orchestrator.store,
@@ -339,8 +351,6 @@ def build_jobs_and_reports_router(
                 status_code=422,
                 detail={"error": "numeric_consistency_failed", "message": str(exc), "offending": exc.offending_tokens},
             )
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc))
 
         headers = {
             "X-Amber-Report-Format": fmt,
@@ -404,8 +414,14 @@ def build_jobs_and_reports_router(
         )
 
     @router.post("/api/workspace/reset")
-    def reset_workspace() -> dict[str, Any]:
-        """Regenerate fresh synthetic Project Alpha dataset (clears outbox/orders for repeatable demos)."""
+    def reset_workspace(request: Request) -> dict[str, Any]:
+        """Regenerate fresh synthetic Project Alpha dataset (admin/project_manager only)."""
+        principal = require_request_principal(request, runtime, cfg, require_workspace=True)
+        if not (principal.has_role("admin", "project_manager") and principal.can_execute_external_actions):
+            raise HTTPException(
+                status_code=403,
+                detail="Destructive workspace reset requires an authorized administrator or project manager role.",
+            )
         summary = generate_dataset(cfg.data_dir, clean=True)
         runtime.orchestrator.store.clear_floor_progress_updates()
         if runtime.orchestrator.store.is_postgres and runtime.orchestrator.store.pg_adapter is not None:

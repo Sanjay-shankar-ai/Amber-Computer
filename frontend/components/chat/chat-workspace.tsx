@@ -45,6 +45,7 @@ import {
   VendorBudgetAlert,
   VendorEmailDraftApproval,
   chatApi,
+  getAuthHeaders,
 } from "@/lib/chat-api";
 import { useApp } from "@/lib/app-context";
 import { cn, formatIndianDate } from "@/lib/utils";
@@ -113,6 +114,20 @@ function writeWarmProjectCache(patch: Partial<ProjectViewCacheSnapshot>): void {
   if (typeof window !== "undefined") {
     try {
       window.sessionStorage.setItem(PROJECT_VIEW_CACHE_KEY, JSON.stringify(_memProjectCache));
+    } catch {}
+  }
+}
+
+function clearWarmProjectCache(): void {
+  _memProjectCache.summary = null;
+  _memProjectCache.floors = [];
+  _memProjectCache.products = [];
+  _memProjectCache.pending = null;
+  _memProjectCache.conversations = null;
+  if (typeof window !== "undefined") {
+    try {
+      window.sessionStorage.removeItem(PROJECT_VIEW_CACHE_KEY);
+      window.sessionStorage.removeItem(ACTIVE_CONV_KEY);
     } catch {}
   }
 }
@@ -259,7 +274,7 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
   const searchParams = useSearchParams();
   const isDevMode = searchParams.get("dev") === "1";
   const wantsNewChat = searchParams.get("new") === "1";
-  const { pushToast, setLandingIntroDone, authUser } = useApp();
+  const { pushToast, setLandingIntroDone, authUser, authLoading } = useApp();
   const prevAuthUidRef = useRef<string | null>(null);
 
   // Persistent Conversations — switched via compact ConversationTopBar or standalone left sidebar
@@ -351,6 +366,29 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
   const latestUserTurnRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const bootedRef = useRef(false);
+  const submittingRef = useRef(false);
+  const activeConvIdRef = useRef<string | null>(null);
+  const streamSeqRef = useRef(0);
+  const streamAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    activeConvIdRef.current = activeConvId;
+  }, [activeConvId]);
+
+  const cancelActiveStream = useCallback(() => {
+    streamSeqRef.current += 1;
+    if (streamAbortRef.current) {
+      try {
+        streamAbortRef.current.abort();
+      } catch {}
+      streamAbortRef.current = null;
+    }
+    submittingRef.current = false;
+    setLoading(false);
+    setActiveLoadingSteps(null);
+    setProgressChecklist([]);
+    setStreamProgress(null);
+  }, []);
 
   // Voice dictation (Web Speech API)
   const [isListening, setIsListening] = useState(false);
@@ -371,6 +409,9 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
     return () => {
       try {
         recognitionRef.current?.stop();
+      } catch {}
+      try {
+        streamAbortRef.current?.abort();
       } catch {}
     };
   }, []);
@@ -566,8 +607,10 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
 
   const openConversation = useCallback(
     async (convId: string) => {
+      cancelActiveStream();
       const reqSeq = ++openConvSeqRef.current;
       // Instant UI highlight & session tracking on click (0ms latency)
+      activeConvIdRef.current = convId;
       setActiveConvId(convId);
       setErrorMsg(null);
       if (typeof window !== "undefined") {
@@ -612,12 +655,14 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
         }
       }
     },
-    [applyConversationDetail]
+    [applyConversationDetail, cancelActiveStream]
   );
 
   const startFreshChat = useCallback(() => {
+    cancelActiveStream();
     openConvSeqRef.current += 1;
     setSwitchingConv(false);
+    activeConvIdRef.current = null;
     setActiveConvId(null);
     setTurns([]);
     setDraftStates({});
@@ -625,11 +670,11 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
     if (typeof window !== "undefined") {
       window.sessionStorage.removeItem(ACTIVE_CONV_KEY);
     }
-  }, []);
+  }, [cancelActiveStream]);
 
   // Boot: hydrate warm cache immediately (zero blank skeleton flash across /chat <-> /chatbot navigation), then revalidate in background
   useEffect(() => {
-    if (bootedRef.current) return;
+    if (authLoading || bootedRef.current) return;
     bootedRef.current = true;
     try {
       if (typeof window !== "undefined") {
@@ -658,6 +703,8 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
     void refreshMemory();
     void fetch(`${process.env.NEXT_PUBLIC_AMBER_API_URL || "http://127.0.0.1:8100"}/api/chat/briefing?session_id=${SESSION_ID}`, {
       cache: "no-store",
+      credentials: "include",
+      headers: getAuthHeaders(),
     })
       .then((r) => (r.ok ? r.json() : null))
       .then((b) => {
@@ -710,6 +757,7 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
       }
     });
   }, [
+    authLoading,
     wantsNewChat,
     refreshProjectView,
     refreshPending,
@@ -721,17 +769,22 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
     setLandingIntroDone,
   ]);
 
-  // Re-scope conversation list cleanly if authenticated user signs in, switches, or logs out
+  // Re-scope conversations & warm caches cleanly when authenticated user signs in, switches, or logs out
   useEffect(() => {
-    const uid = authUser?.user_id || "guest";
+    const scopeKey = authUser?.user_id || "guest";
     if (prevAuthUidRef.current === null) {
-      prevAuthUidRef.current = uid;
+      prevAuthUidRef.current = scopeKey;
       return;
     }
-    if (prevAuthUidRef.current === uid) return;
-    prevAuthUidRef.current = uid;
+    if (prevAuthUidRef.current === scopeKey) return;
+    prevAuthUidRef.current = scopeKey;
+    clearWarmProjectCache();
     chatApi.invalidateConversationCache();
     startFreshChat();
+    void refreshProjectView();
+    void refreshPending();
+    void refreshBudgetAlerts();
+    void refreshMemory();
     void refreshConversations().then((list) => {
       if (list.length > 0 && !wantsNewChat) {
         const firstId = list[0].conversation_id;
@@ -742,7 +795,17 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
         }
       }
     });
-  }, [authUser?.user_id, wantsNewChat, startFreshChat, refreshConversations, openConversation]);
+  }, [
+    authUser?.user_id,
+    wantsNewChat,
+    startFreshChat,
+    refreshProjectView,
+    refreshPending,
+    refreshBudgetAlerts,
+    refreshMemory,
+    refreshConversations,
+    openConversation,
+  ]);
 
   // Passive pending & budget alert polling + immediate return detection when user focuses / returns to tab
   useEffect(() => {
@@ -875,7 +938,8 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
   const sendQuery = useCallback(
     async (rawText: string) => {
       const text = rawText.trim();
-      if (!text || loading) return;
+      if (!text || loading || submittingRef.current) return;
+      submittingRef.current = true;
       stopVoiceInput();
       setErrorMsg(null);
       setInput("");
@@ -888,42 +952,41 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
       });
 
       // Avoid a blocking round-trip before Turn 1 streaming; backend _persist_turn creates the row atomically
-      let convId = activeConvId;
+      let convId = activeConvIdRef.current || activeConvId;
       if (!convId) {
         const randHex =
           typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
             ? crypto.randomUUID().replace(/-/g, "").slice(0, 8).toUpperCase()
             : Math.random().toString(16).slice(2, 10).toUpperCase();
         convId = `CONV-${randHex}`;
+        activeConvIdRef.current = convId;
         setActiveConvId(convId);
         if (typeof window !== "undefined") {
           window.sessionStorage.setItem(ACTIVE_CONV_KEY, convId);
         }
       }
 
+      const myStreamSeq = ++streamSeqRef.current;
+      const controller = new AbortController();
+      streamAbortRef.current = controller;
+
       const userTurn: ChatTurnItem = {
-        id: `u-${Date.now()}`,
+        id: `u-${Date.now()}-${myStreamSeq}`,
         role: "user",
         timestamp: nowClock(),
         text,
       };
       setTurns((prev) => [...prev, userTurn]);
-      const localSteps = getLoadingStepsForQuery(text);
-      setActiveLoadingSteps(localSteps);
-      setProgressChecklist(
-        localSteps
-          ? localSteps.map((lbl, idx) => ({
-              label: lbl.replace(/\.{3}$/, ""),
-              status: idx === 0 ? "in_progress" : "pending",
-            }))
-          : []
-      );
-      setStreamProgress(
-        localSteps
-          ? { mode: "steps", label: localSteps[0] }
-          : { mode: "typing", label: "Amber is replying..." }
-      );
+      // Honest immediate acknowledgement — steps are populated strictly from real backend SSE progress events
+      setActiveLoadingSteps(null);
+      setProgressChecklist([]);
+      setStreamProgress({ mode: "typing", label: "Understanding your request..." });
       setLoading(true);
+
+      const isStale = () =>
+        streamSeqRef.current !== myStreamSeq ||
+        activeConvIdRef.current !== convId ||
+        controller.signal.aborted;
 
       try {
         const res = await chatApi.queryStream(
@@ -931,6 +994,7 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
           SESSION_ID,
           convId || undefined,
           (prog) => {
+            if (isStale()) return;
             setStreamProgress({ mode: prog.mode, label: prog.label });
             if (prog.mode === "steps" && prog.label) {
               const clean = prog.label.replace(/\.{3}$/, "").trim();
@@ -947,24 +1011,28 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
                 const doneItems = prev
                   .filter((it) => it.status !== "pending")
                   .map((it) => ({ ...it, status: "done" as const }));
-                const pendingItems = prev.filter((it) => it.status === "pending");
                 return [
                   ...doneItems,
                   { label: clean, status: "in_progress" as const },
-                  ...pendingItems,
                 ].slice(0, 6);
               });
             }
           },
           (partial) => {
+            if (isStale()) return;
             if (partial?.answer_text) {
               setProgressChecklist((prev) =>
                 prev.map((it) => ({ ...it, status: "done" as const }))
               );
               setStreamProgress({ mode: "typing", label: partial.answer_text });
             }
-          }
+          },
+          controller.signal
         );
+        if (isStale()) {
+          if (convId) chatApi.invalidateConversationCache(convId);
+          return;
+        }
         if (res.email_drafts.length > 0) {
           setDraftStates((prev) => {
             const next = { ...prev };
@@ -980,7 +1048,9 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
           timestamp: nowClock(),
           response: res,
         };
-        setTurns((prev) => [...prev, assistantTurn]);
+        setTurns((prev) =>
+          prev.some((t) => t.id === assistantTurn.id) ? prev : [...prev, assistantTurn]
+        );
         if (convId) {
           chatApi.invalidateConversationCache(convId);
         }
@@ -1018,17 +1088,25 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
         } else {
           void refreshConversations();
         }
-      } catch (err) {
-        setErrorMsg(
-          err instanceof Error
-            ? err.message
-            : "Could not reach the Amber MCP backend on port 8100."
-        );
+      } catch (err: any) {
+        if (isStale() || err?.name === "AbortError") {
+          return;
+        }
+        const rawMsg = err instanceof Error ? err.message : "";
+        const safeMsg =
+          rawMsg && !rawMsg.startsWith("{") && !rawMsg.includes("Traceback")
+            ? rawMsg
+            : "Could not reach Amber's backend right now. Please try again.";
+        setErrorMsg(safeMsg);
       } finally {
-        setLoading(false);
-        setActiveLoadingSteps(null);
-        setProgressChecklist([]);
-        setStreamProgress(null);
+        if (streamSeqRef.current === myStreamSeq) {
+          streamAbortRef.current = null;
+          submittingRef.current = false;
+          setLoading(false);
+          setActiveLoadingSteps(null);
+          setProgressChecklist([]);
+          setStreamProgress(null);
+        }
       }
     },
     [
@@ -1743,12 +1821,8 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
                 })()}
 
                 {loading && (() => {
-                  const effMode = streamProgress?.mode ?? (activeLoadingSteps ? "steps" : "typing");
-                  const effLabel =
-                    streamProgress?.label ||
-                    (activeLoadingSteps
-                      ? activeLoadingSteps[Math.min(loadingStep, activeLoadingSteps.length - 1)]
-                      : "Amber is replying...");
+                  const effMode = streamProgress?.mode ?? "typing";
+                  const effLabel = streamProgress?.label || "Understanding your request...";
                   if (effMode === "steps" || progressChecklist.length > 0) {
                     const items =
                       progressChecklist.length > 0
@@ -1761,6 +1835,19 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
                           data-testid="calm-stepped-progress"
                           className="rounded-card border border-sand bg-white px-4 py-3 shadow-soft space-y-2"
                         >
+                          <div className="flex items-center justify-between gap-2 pb-0.5">
+                            <span className="text-[10.5px] font-semibold uppercase tracking-wider text-ink-muted">
+                              Working on your request
+                            </span>
+                            <button
+                              type="button"
+                              onClick={cancelActiveStream}
+                              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-ink-muted hover:bg-beige hover:text-navy cursor-pointer"
+                            >
+                              <X className="h-3 w-3" />
+                              <span>Cancel</span>
+                            </button>
+                          </div>
                           {items.map((step, sidx) => (
                             <div key={`${step.label}-${sidx}`} className="flex items-center gap-2.5 text-xs">
                               {step.status === "done" ? (
@@ -1784,7 +1871,7 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
                           ))}
                         </div>
                         {isPreviewText && (
-                          <div className="rounded-card border border-sand bg-white px-4 py-3 text-xs text-ink leading-relaxed shadow-soft whitespace-pre-wrap">
+                          <div className="rounded-card border border-sand bg-white px-4 py-3 text-xs text-ink leading-relaxed shadow-soft whitespace-pre-wrap break-words">
                             {effLabel.slice(0, 600)}
                           </div>
                         )}
@@ -1795,20 +1882,39 @@ function ChatWorkspaceInner({ mode }: { mode: ChatWorkspaceMode }) {
                     <div
                       data-testid="conversational-typing-indicator"
                       className={cn(
-                        "inline-flex items-center gap-2 rounded-card border border-sand bg-white px-3.5 py-2.5 text-xs shadow-soft",
-                        effLabel.length > 90 ? "block w-full text-ink leading-relaxed" : "text-ink-muted"
+                        "flex items-center justify-between gap-3 rounded-card border border-sand bg-white px-3.5 py-2.5 text-xs shadow-soft",
+                        effLabel.length > 90 ? "w-full text-ink leading-relaxed items-start" : "inline-flex text-ink-muted"
                       )}
                     >
-                      <span className="h-2 w-2 shrink-0 rounded-full bg-gold animate-pulse" aria-hidden="true" />
-                      <span className="whitespace-pre-wrap">{effLabel.slice(0, 600)}</span>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="h-2 w-2 shrink-0 rounded-full bg-gold animate-pulse" aria-hidden="true" />
+                        <span className="whitespace-pre-wrap break-words">{effLabel.slice(0, 600)}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={cancelActiveStream}
+                        className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-ink-muted hover:bg-beige hover:text-navy cursor-pointer"
+                      >
+                        Cancel
+                      </button>
                     </div>
                   );
                 })()}
 
                 {errorMsg && (
-                  <div className="flex items-start gap-2 rounded-card border border-status-risk/30 bg-status-risk-bg p-3 text-xs text-status-risk">
-                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                    <span>{errorMsg}</span>
+                  <div className="flex items-start justify-between gap-2 rounded-card border border-status-risk/30 bg-status-risk-bg p-3 text-xs text-status-risk">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                      <span className="break-words">{errorMsg}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setErrorMsg(null)}
+                      aria-label="Dismiss error"
+                      className="shrink-0 rounded p-0.5 text-status-risk/80 hover:bg-white/60 hover:text-status-risk cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
                   </div>
                 )}
 

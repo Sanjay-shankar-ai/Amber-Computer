@@ -5,8 +5,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 from pydantic import BaseModel
+from starlette.requests import Request
 
 from src.api.starlette_router import APIRouter, Header, HTTPException, Query, Response
+from src.auth.security import require_request_principal, resolve_principal_from_request
+from src.auth.tenant import assert_tenant_scope, get_current_tenant_context, is_demo_project_alpha_context
 from src.config import Settings
 from src.reports.daily_service import authorize_report_access, generate_daily_project_report
 from src.storage.daily_report_store import DailyReportStore
@@ -23,26 +26,23 @@ class DailyReportGenerateRequest(BaseModel):
 def build_daily_reports_router(runtime: Any, cfg: Settings) -> APIRouter:
     router = APIRouter(tags=["daily-reports"])
 
-    def _resolve_uid(authorization: Optional[str], x_user_id: Optional[str]) -> str:
-        if authorization and authorization.lower().startswith("bearer "):
-            tok = authorization.split(" ", 1)[1].strip()
-            usr = runtime.orchestrator.store.get_user_by_token(tok)
-            if usr and usr.get("user_id"):
-                return str(usr["user_id"])
-        if x_user_id and x_user_id.strip():
-            return x_user_id.strip()
-        return "guest"
-
     @router.post("/api/reports/daily/generate")
     def generate_daily_report_endpoint(
         req: DailyReportGenerateRequest,
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
+        request: Request,
         x_vendor_id: Optional[str] = Header(default=None),
     ) -> dict[str, Any]:
         if x_vendor_id and x_vendor_id.strip():
             raise HTTPException(status_code=403, detail="Vendors cannot access confidential client daily project reports.")
-        uid = _resolve_uid(authorization, x_user_id)
+        principal = require_request_principal(request, runtime, cfg, require_workspace=True)
+        ctx = get_current_tenant_context()
+        assert_tenant_scope(ctx, project_id=req.project_id, resource_label=f"daily report for project '{req.project_id}'")
+        if ctx is not None and not is_demo_project_alpha_context(ctx):
+            raise HTTPException(
+                status_code=400,
+                detail="No daily progress logs have been recorded for this organization project yet.",
+            )
+        uid = principal.user_id
         try:
             with runtime._lock:
                 res = generate_daily_project_report(
@@ -53,7 +53,7 @@ def build_daily_reports_router(runtime: Any, cfg: Settings) -> APIRouter:
                     timezone_name=req.timezone_name,
                     query=req.query,
                     explicit_date=req.explicit_date,
-                    llm_client=getattr(runtime.chat_service, "llm", None),
+                    llm_client=getattr(runtime.orchestrator, "llm", None),
                     use_llm=req.use_llm,
                 )
             return {
@@ -72,32 +72,46 @@ def build_daily_reports_router(runtime: Any, cfg: Settings) -> APIRouter:
 
     @router.get("/api/reports/daily")
     def list_daily_reports_endpoint(
+        request: Request,
         project_id: Optional[str] = Query(default=None),
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
         x_vendor_id: Optional[str] = Header(default=None),
     ) -> dict[str, Any]:
         if x_vendor_id and x_vendor_id.strip():
             raise HTTPException(status_code=403, detail="Unauthorized: vendor role cannot list client project reports.")
-        uid = _resolve_uid(authorization, x_user_id)
+        principal = require_request_principal(request, runtime, cfg, require_workspace=True)
+        ctx = get_current_tenant_context()
+        if project_id:
+            assert_tenant_scope(ctx, project_id=project_id, resource_label=f"daily reports for '{project_id}'")
+        uid = principal.user_id
         d_store = DailyReportStore(runtime.orchestrator.store, cfg.data_dir)
+        if ctx is not None and not is_demo_project_alpha_context(ctx):
+            eff_proj = project_id or ctx.project_id
+            all_r = d_store.list_generated_reports(project_id=eff_proj)
+            visible = [r for r in all_r if r.get("generated_by") == uid]
+            return {"count": len(visible), "reports": visible}
         all_r = d_store.list_generated_reports(project_id=project_id)
-        visible = [r for r in all_r if r.get("generated_by") in ("guest", uid)]
+        if principal.has_role("demo_evaluator", "admin"):
+            visible = [r for r in all_r if r.get("generated_by") in ("guest", uid)]
+        else:
+            visible = [r for r in all_r if r.get("generated_by") == uid]
         return {"count": len(visible), "reports": visible}
 
     @router.get("/api/reports/daily/{report_id}")
     def get_daily_report_meta(
         report_id: str,
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
+        request: Request,
         x_vendor_id: Optional[str] = Header(default=None),
     ) -> dict[str, Any]:
+        principal = require_request_principal(request, runtime, cfg, require_workspace=True)
         d_store = DailyReportStore(runtime.orchestrator.store, cfg.data_dir)
         meta = d_store.get_generated_report(report_id)
         if not meta:
             raise HTTPException(status_code=404, detail=f"Daily report '{report_id}' not found.")
+        owner = str(meta.get("generated_by") or "")
+        if owner == "guest" and not principal.has_role("demo_evaluator", "admin"):
+            raise HTTPException(status_code=403, detail="Forbidden: report belongs to another workspace account.")
         try:
-            authorize_report_access(meta, user_id=_resolve_uid(authorization, x_user_id), vendor_header=x_vendor_id)
+            authorize_report_access(meta, user_id=principal.user_id, vendor_header=x_vendor_id)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
         return meta
@@ -105,29 +119,50 @@ def build_daily_reports_router(runtime: Any, cfg: Settings) -> APIRouter:
     @router.get("/api/reports/daily/{report_id}/download")
     def download_daily_report_pdf(
         report_id: str,
+        request: Request,
         download: bool = Query(default=True),
         exp: Optional[int] = Query(default=None),
         sig: Optional[str] = Query(default=None),
         uid: Optional[str] = Query(default=None),
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
         x_vendor_id: Optional[str] = Header(default=None),
     ) -> Response:
         d_store = DailyReportStore(runtime.orchestrator.store, cfg.data_dir)
         meta = d_store.get_generated_report(report_id)
         if not meta:
             raise HTTPException(status_code=404, detail=f"Daily report '{report_id}' not found.")
-        try:
-            authorize_report_access(
-                meta,
-                user_id=_resolve_uid(authorization, x_user_id),
-                vendor_header=x_vendor_id,
-                exp=exp,
-                sig=sig,
-                uid_param=uid,
-            )
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc))
+
+        principal = resolve_principal_from_request(request, runtime, cfg)
+        if principal is not None:
+            if not principal.has_workspace_access():
+                raise HTTPException(status_code=403, detail="Workspace access pending.")
+            owner = str(meta.get("generated_by") or "")
+            if owner == "guest" and not principal.has_role("demo_evaluator", "admin"):
+                raise HTTPException(status_code=403, detail="Forbidden: report belongs to another workspace account.")
+            try:
+                authorize_report_access(
+                    meta,
+                    user_id=principal.user_id,
+                    vendor_header=x_vendor_id,
+                    exp=exp,
+                    sig=sig,
+                    uid_param=uid,
+                )
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc))
+        else:
+            if exp is None or sig is None or not uid:
+                raise HTTPException(status_code=401, detail="Authentication or signed download link required.")
+            try:
+                authorize_report_access(
+                    meta,
+                    user_id=None,
+                    vendor_header=x_vendor_id,
+                    exp=exp,
+                    sig=sig,
+                    uid_param=uid,
+                )
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc))
 
         p = Path(meta["storage_location"])
         pdf_bytes: Optional[bytes] = None
@@ -140,7 +175,6 @@ def build_daily_reports_router(runtime: Any, cfg: Settings) -> APIRouter:
             if tmp_alt.exists():
                 pdf_bytes = tmp_alt.read_bytes()
             else:
-                # Stateless serverless fallback: deterministically rebuild the dated daily PDF on demand
                 from src.reports.daily_analytics import build_daily_project_report_data
                 from src.reports.daily_pdf_renderer import render_daily_project_pdf
                 from src.storage.ecosystem_store import EcosystemStore

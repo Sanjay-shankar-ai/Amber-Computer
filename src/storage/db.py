@@ -14,6 +14,7 @@ from src.storage.auth_store import AuthStoreMixin
 from src.storage.pg_adapter import PostgresPoolAdapter, is_postgres_dsn
 from src.storage.pg_workspace import register_pg_workspace
 from src.storage.vendor_mail_store import VendorMailStoreMixin
+from src.utils.errors import DatabaseConfigError
 
 class StateStore(AuthStoreMixin, VendorMailStoreMixin):
     """Thread-safe Supabase PostgreSQL 17 DAO serving as the durable source of truth."""
@@ -24,6 +25,11 @@ class StateStore(AuthStoreMixin, VendorMailStoreMixin):
         database_url: Optional[str] = None,
         data_dir: Optional[Path | str] = None,
         pg_schema: Optional[str] = None,
+        *,
+        defer_init: bool = False,
+        connect_timeout: Optional[int] = None,
+        pool_timeout: Optional[float] = None,
+        max_size: Optional[int] = None,
     ) -> None:
         raw_dsn = database_url if is_postgres_dsn(database_url) else (str(db_path) if is_postgres_dsn(db_path) else None)
         if not raw_dsn:
@@ -31,13 +37,20 @@ class StateStore(AuthStoreMixin, VendorMailStoreMixin):
 
             raw_dsn = get_settings().database_url
         if not is_postgres_dsn(raw_dsn):
-            raise RuntimeError(
+            raise DatabaseConfigError(
                 "DATABASE_URL (Supabase PostgreSQL 17) is required; local SQLite persistence has been removed."
             )
         self.is_postgres: bool = True
         self.database_url: str = str(raw_dsn).strip()
         self.pg_schema: Optional[str] = pg_schema.strip() if pg_schema and pg_schema.strip() else None
-        self.pg_adapter: PostgresPoolAdapter = PostgresPoolAdapter(self.database_url, schema_name=self.pg_schema)
+        self.pg_adapter: PostgresPoolAdapter = PostgresPoolAdapter(
+            self.database_url,
+            schema_name=self.pg_schema,
+            defer_init=defer_init,
+            connect_timeout=connect_timeout,
+            pool_timeout=pool_timeout,
+            max_size=max_size,
+        )
         self.db_path = Path("./data/supabase_postgres.remote")
         self.display_target: str = (
             f"{self.pg_adapter.masked_dsn} [schema={self.pg_schema}]"
@@ -45,7 +58,7 @@ class StateStore(AuthStoreMixin, VendorMailStoreMixin):
             else self.pg_adapter.masked_dsn
         )
         if data_dir is not None:
-            register_pg_workspace(data_dir, self.pg_adapter)
+            register_pg_workspace(data_dir, self.pg_adapter, defer_schema=defer_init)
 
     def _connect(self) -> Any:
         return self.pg_adapter.connect()

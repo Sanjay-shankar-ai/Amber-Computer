@@ -164,7 +164,7 @@ def _wrap_endpoint(fn: Callable[..., Any]) -> Callable[[Request], Any]:
                     continue
 
                 # 2. Request object injection if requested
-                if ann is Request:
+                if ann is Request or ann == "Request":
                     kwargs[name] = request
                     continue
 
@@ -251,6 +251,11 @@ def _wrap_endpoint(fn: Callable[..., Any]) -> Callable[[Request], Any]:
             return JSONResponse(result)
         except HTTPException as exc:
             return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+        except Exception as exc:
+            from src.utils.errors import classify_backend_exception
+
+            status_code, payload = classify_backend_exception(exc)
+            return JSONResponse(payload, status_code=status_code)
 
     return _starlette_endpoint
 

@@ -14,6 +14,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
+from src.auth.tenant import get_current_tenant_context, is_demo_project_alpha_context
 from src.chat.budget_monitor import detect_and_record_budget_event, format_budget_reminder_summary
 from src.chat.document_memory import DocumentMemoryService
 from src.chat.floor_progress import parse_floor_progress_update
@@ -84,31 +85,97 @@ class QueryDrivenChatService(
         req: ChatQueryRequest,
         *,
         precomputed_intent: Optional[Any] = None,
+        precomputed_context: Optional[tuple[Any, Any, Any, Any, Any]] = None,
     ) -> ChatQueryResponse:
-        sid = req.session_id or self.default_session_id
+        ctx = get_current_tenant_context()
+        if ctx is not None:
+            # Always bind query to verified authenticated user & tenant session namespace
+            req.user_id = ctx.authenticated_user_id
+            sid = ctx.session_namespace
+            req.session_id = sid
+        else:
+            sid = req.session_id or self.default_session_id
+
         job = self._ensure_session_job(sid)
         sim_day = int(job["current_sim_day"])
         as_of_date = str(job["as_of_date"])
         query_id = f"Q-{uuid.uuid4().hex[:8].upper()}"
 
-        # Load persisted conversation memory & resolve pronouns/entities/constraints (enforces user isolation)
-        known_vendors = list(self._load_vendor_contacts(sid).values())
-        known_materials = list(self._load_materials_raw().values())
-        conv_memory, recent_msgs = load_conversation_context(
-            self.store,
-            conversation_id=req.conversation_id,
-            user_id=req.user_id,
-            session_id=sid,
-            as_of_date=as_of_date,
-        )
-        resolved_ctx = resolve_follow_up_context(
-            req.query,
-            conv_memory,
-            recent_msgs,
-            as_of_date=as_of_date,
-            known_vendors=known_vendors,
-            known_materials=known_materials,
-        )
+        # Non-demo real organizations start with an EMPTY workspace and NEVER inherit Project Alpha data
+        if ctx is not None and not is_demo_project_alpha_context(ctx):
+            conv_memory, recent_msgs = load_conversation_context(
+                self.store,
+                conversation_id=req.conversation_id,
+                user_id=req.user_id,
+                session_id=sid,
+                as_of_date=as_of_date,
+            )
+            resolved_ctx = resolve_follow_up_context(
+                req.query,
+                conv_memory,
+                recent_msgs,
+                as_of_date=as_of_date,
+                known_vendors=[],
+                known_materials=[],
+            )
+            docs = self.store.list_uploaded_documents(sid)
+            if docs:
+                doc_list = "\n".join(f"- **{d.get('filename')}** — {d.get('summary', '')[:160]}" for d in docs[:6])
+                ans = (
+                    f"Your workspace (`{ctx.workspace_id}` · project `{ctx.project_id}`) is isolated from Project Alpha and currently contains **{len(docs)} uploaded document(s)**:\n\n"
+                    f"{doc_list}\n\n"
+                    "Upload additional BOM spreadsheets, vendor quotes, or schedules so Amber can evaluate materials, risks, and suppliers for your project."
+                )
+            else:
+                ans = (
+                    f"Your organization workspace (`{ctx.workspace_id}` · project `{ctx.project_id}`) is active and **completely isolated** — it starts clean with no Project Alpha records.\n\n"
+                    "To begin running construction intelligence for this project:\n"
+                    "- Upload project specifications, BOQ/BOM files, or supplier quotes using the paperclip icon.\n"
+                    "- Invite team members or add projects under **Workspace Settings**.\n"
+                    "- Ask questions about your uploaded documents once added."
+                )
+            resp = ChatQueryResponse(
+                currency="INR",
+                query_id=query_id,
+                session_id=sid,
+                conversation_id=req.conversation_id,
+                intent="general_project_question",
+                intent_confidence=0.95,
+                scope_note=f"tenant_workspace_isolated|{ctx.organization_id}|{ctx.workspace_id}|{ctx.project_id}",
+                answer_text=ans,
+                pending_count=0,
+                citations=[],
+                confidence=ConfidenceAssessment(
+                    score=0.95,
+                    rationale="Verified empty tenant workspace state; Project Alpha demonstration dataset strictly excluded.",
+                    missing_data=["Project BOM, schedule, and vendor records for this organization"],
+                    requires_human_handoff=False,
+                ),
+                confidence_label=confidence_word(0.95),
+            )
+            return self._persist_turn(req, resp, resolved_ctx=resolved_ctx)
+
+        # Reuse preloaded conversation context from SSE router when available (prevents duplicate DB/JSON reads)
+        if precomputed_context is not None:
+            conv_memory, recent_msgs, resolved_ctx, known_vendors, known_materials = precomputed_context
+        else:
+            known_vendors = list(self._load_vendor_contacts(sid).values())
+            known_materials = list(self._load_materials_raw().values())
+            conv_memory, recent_msgs = load_conversation_context(
+                self.store,
+                conversation_id=req.conversation_id,
+                user_id=req.user_id,
+                session_id=sid,
+                as_of_date=as_of_date,
+            )
+            resolved_ctx = resolve_follow_up_context(
+                req.query,
+                conv_memory,
+                recent_msgs,
+                as_of_date=as_of_date,
+                known_vendors=known_vendors,
+                known_materials=known_materials,
+            )
 
         def _finish(r: ChatQueryResponse) -> ChatQueryResponse:
             return self._persist_turn(req, r, resolved_ctx=resolved_ctx)
@@ -172,7 +239,15 @@ class QueryDrivenChatService(
 
         q_low = (norm_q or req.query).lower()
         if (
-            not any(k in q_low for k in ("compare", "cheaper", "alternate", "draft", "report", "pdf", "docx", "quotation", "wait till", "resume work"))
+            not any(
+                k in q_low
+                for k in (
+                    "compare", "cheaper", "alternate", "draft", "report", "pdf", "docx",
+                    "quotation", "wait till", "resume work", "recover", "mitigate",
+                    "without increasing", "should we", "based on", "analyze", "analyse",
+                    "evaluate", "strategy", "trade-off", "critical path",
+                )
+            )
             and any(
                 k in q_low
                 for k in (
@@ -221,6 +296,26 @@ class QueryDrivenChatService(
                 session_id=sid,
                 sim_day=sim_day,
                 query=norm_q or req.query,
+            )
+            return _finish(resp)
+
+        # 0d. Conversation-scoped decision memory recall ("Why did we select this vendor?", "What alternatives did we reject?", etc.)
+        if self._is_decision_recall_query(norm_q or req.query, resolved_ctx):
+            q_log_id = self.logger.log(
+                job_id=sid,
+                simulated_day=sim_day,
+                actor="decision_memory",
+                action_type="decision_recall",
+                status="EXECUTED",
+                request={"query_id": query_id, "query": req.query, "conversation_id": req.conversation_id},
+                response={"decision_count": len(resolved_ctx.memory.decision_history or [])},
+            )
+            resp = self._handle_decision_recall_followup(
+                query_id=query_id,
+                session_id=sid,
+                req=req,
+                resolved_ctx=resolved_ctx,
+                q_log_id=q_log_id,
             )
             return _finish(resp)
 

@@ -1,13 +1,28 @@
 "use client";
 
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { motion, useScroll, useSpring } from "framer-motion";
-import { ArrowRight, Building2, LogIn, Mail, MessageSquare, Moon, Sun, User, X } from "lucide-react";
+import {
+  ArrowRight,
+  Building2,
+  ChevronDown,
+  KeyRound,
+  LogIn,
+  LogOut,
+  Mail,
+  MessageSquare,
+  Moon,
+  ShieldCheck,
+  Sun,
+  User,
+  X,
+} from "lucide-react";
 import { useApp } from "@/lib/app-context";
 import { cn } from "@/lib/utils";
 import { AuthModal } from "./auth-modal";
+import { SetPasswordModal } from "./set-password-modal";
 import { SourceViewerDrawer } from "./source-viewer-drawer";
 
 /** Subtle architectural building elevation & skyline drafting motif for the open header space */
@@ -175,9 +190,37 @@ export function SiteShell({ children }: { children: React.ReactNode }) {
     setChatTheme,
     authUser,
     openAuthModal,
+    openSetPasswordModal,
+    openChatOrAuth,
+    logoutUser,
   } = useApp();
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const accountMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (accountMenuRef.current && !accountMenuRef.current.contains(e.target as Node)) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setAccountMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [accountMenuOpen]);
   const isLandingRoute = pathname === "/";
-  const isChatRoute = pathname === "/chat" || pathname === "/chatbot" || pathname === "/vendor-mail";
+  const isChatRoute =
+    pathname === "/chat" ||
+    pathname === "/chatbot" ||
+    pathname === "/vendor-mail";
   const isStandaloneChatbot = pathname === "/chatbot";
   const isVendorMailRoute = pathname === "/vendor-mail";
   const effectiveTheme = isStandaloneChatbot ? chatTheme : "light";
@@ -335,6 +378,7 @@ export function SiteShell({ children }: { children: React.ReactNode }) {
             {isLandingRoute && showHeaderCta && (
               <Link
                 href="/chat?new=1"
+                onClick={(e) => openChatOrAuth(e, "/chat?new=1")}
                 data-testid="header-chat-cta"
                 className="btn-primary px-4 py-2 text-sm whitespace-nowrap transition-all duration-200 ease-out motion-reduce:transition-none"
               >
@@ -343,30 +387,132 @@ export function SiteShell({ children }: { children: React.ReactNode }) {
               </Link>
             )}
 
-            {/* Top-Last-Right Corner: Login / Signed-In Account Button */}
-            <button
-              type="button"
-              onClick={() => openAuthModal("login")}
-              data-testid="header-login-btn"
-              className={cn(
-                "inline-flex h-8 items-center gap-1.5 rounded-control px-3 text-xs font-medium whitespace-nowrap transition-all duration-150 cursor-pointer",
-                authUser
-                  ? "border border-gold/60 bg-beige text-navy hover:bg-sand/40"
-                  : "border border-navy bg-paper text-navy hover:bg-navy hover:text-white"
-              )}
-            >
-              {authUser ? (
-                <>
-                  <User className="h-3.5 w-3.5 text-gold-ink" />
-                  <span className="max-w-[110px] truncate">{authUser.full_name}</span>
-                </>
-              ) : (
-                <>
-                  <LogIn className="h-3.5 w-3.5" />
-                  <span>Login</span>
-                </>
-              )}
-            </button>
+            {/* Top-Last-Right Corner: Login or Enterprise Account Dropdown with Profile Avatar */}
+            {authUser ? (
+              <div ref={accountMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setAccountMenuOpen((open) => !open)}
+                  aria-expanded={accountMenuOpen}
+                  aria-haspopup="menu"
+                  data-testid="header-account-btn"
+                  className="inline-flex h-8 items-center gap-2 rounded-control border border-gold/60 bg-beige pl-1.5 pr-2.5 text-xs font-medium text-navy whitespace-nowrap transition-all duration-150 hover:bg-sand/40 cursor-pointer"
+                >
+                  {authUser.avatar_url ? (
+                    <img
+                      src={authUser.avatar_url}
+                      alt={authUser.full_name}
+                      referrerPolicy="no-referrer"
+                      className="h-5 w-5 shrink-0 rounded-full border border-gold/60 object-cover"
+                    />
+                  ) : (
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-navy text-[10px] font-bold text-white">
+                      {(authUser.full_name || "U").slice(0, 1).toUpperCase()}
+                    </span>
+                  )}
+                  <span className="max-w-[116px] truncate">{authUser.full_name}</span>
+                  <ChevronDown
+                    className={cn(
+                      "h-3.5 w-3.5 text-ink-muted transition-transform duration-150",
+                      accountMenuOpen && "rotate-180"
+                    )}
+                  />
+                </button>
+
+                {accountMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Account menu"
+                    data-testid="account-dropdown"
+                    className="absolute right-0 mt-2 w-72 overflow-hidden rounded-card border border-sand bg-paper shadow-elevated z-50"
+                  >
+                    <div className="border-b border-sand bg-beige/55 p-3.5">
+                      <div className="flex items-center gap-3">
+                        {authUser.avatar_url ? (
+                          <img
+                            src={authUser.avatar_url}
+                            alt={authUser.full_name}
+                            referrerPolicy="no-referrer"
+                            className="h-10 w-10 shrink-0 rounded-full border border-gold/60 object-cover"
+                          />
+                        ) : (
+                          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-navy font-heading text-xs font-bold text-white">
+                            {(authUser.full_name || "U").slice(0, 2).toUpperCase()}
+                          </span>
+                        )}
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-semibold text-navy">
+                            {authUser.full_name}
+                          </p>
+                          <p className="truncate font-mono text-[11px] text-ink-muted">
+                            {authUser.email}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                        <span className="inline-flex items-center gap-1 rounded-full border border-navy/15 bg-white px-2 py-0.5 font-mono text-[10px] font-semibold text-navy capitalize">
+                          <ShieldCheck className="h-3 w-3 text-gold-ink" />
+                          {authUser.auth_provider === "google"
+                            ? "Google Account"
+                            : authUser.auth_provider === "demo"
+                            ? "Demo Account"
+                            : "Workspace Account"}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="p-1.5 space-y-0.5">
+                      <Link
+                        href="/chat"
+                        role="menuitem"
+                        onClick={() => setAccountMenuOpen(false)}
+                        className="flex w-full items-center gap-2 rounded-control px-3 py-2 text-xs font-medium text-navy hover:bg-beige transition-colors"
+                      >
+                        <User className="h-3.5 w-3.5 text-gold-ink" />
+                        <span>Open Workspace</span>
+                      </Link>
+                      {(authUser.auth_provider === "google" || authUser.auth_provider === "supabase") && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          data-testid="account-set-password-btn"
+                          onClick={() => {
+                            setAccountMenuOpen(false);
+                            openSetPasswordModal(authUser.has_password_auth ? "update" : "set");
+                          }}
+                          className="flex w-full items-center gap-2 rounded-control px-3 py-2 text-xs font-medium text-navy hover:bg-beige transition-colors cursor-pointer"
+                        >
+                          <KeyRound className="h-3.5 w-3.5 text-gold-ink" />
+                          <span>{authUser.has_password_auth ? "Update Password" : "Set Password"}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setAccountMenuOpen(false);
+                          void logoutUser();
+                        }}
+                        className="flex w-full items-center gap-2 rounded-control px-3 py-2 text-xs font-medium text-status-risk hover:bg-status-risk-bg transition-colors cursor-pointer"
+                      >
+                        <LogOut className="h-3.5 w-3.5" />
+                        <span>Sign Out</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => openAuthModal("login")}
+                data-testid="header-login-btn"
+                className="inline-flex h-8 items-center gap-1.5 rounded-control border border-navy bg-paper px-3 text-xs font-medium text-navy whitespace-nowrap transition-all duration-150 hover:bg-navy hover:text-white cursor-pointer"
+              >
+                <LogIn className="h-3.5 w-3.5" />
+                <span>Login</span>
+              </button>
+            )}
           </div>
 
           {/* Interactive Gold Scroll Progress Hairline on Landing Page */}
@@ -462,6 +608,9 @@ export function SiteShell({ children }: { children: React.ReactNode }) {
 
       {/* User Login & Registration Popup Modal */}
       <AuthModal />
+
+      {/* Optional Set / Reset Amber Password Modal for Supabase/Google Users */}
+      <SetPasswordModal />
     </div>
   );
 }

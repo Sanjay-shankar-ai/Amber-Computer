@@ -782,18 +782,21 @@ def classify_intent(
 
     try:
         prompt_q = query if norm_query.lower() == query.strip().lower() else f"{query}\n(Possible typo cleanup: {norm_query})"
-        res = llm_client.call_structured(
-            schema=IntentClassification,
-            system_prompt=INTENT_ROUTER_SYSTEM_PROMPT,
-            user_prompt=render_intent_router_user_prompt(
+        call_kwargs: dict[str, Any] = {
+            "schema": IntentClassification,
+            "system_prompt": INTENT_ROUTER_SYSTEM_PROMPT,
+            "user_prompt": render_intent_router_user_prompt(
                 prompt_q,
                 conversation_context=conversation_context or "",
             ),
-            tier="cheap",
-            job_id=job_id,
-            node_name="chat_intent_router",
-            temperature=0.0,
-        )
+            "tier": "low",
+            "job_id": job_id,
+            "node_name": "chat_intent_router",
+            "temperature": 0.0,
+        }
+        if hasattr(llm_client, "route_for_tier"):
+            call_kwargs["role"] = "intent_classification"
+        res = llm_client.call_structured(**call_kwargs)
         # Guardrail 0: conversational or reminders intents stay direct — never force into report/product tables
         if res.intent in ("conversational", "reminders"):
             res.needs_clarification = False

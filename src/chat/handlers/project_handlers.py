@@ -698,25 +698,42 @@ class ProjectHandlersMixin:
                     f"Committed BOM/PO baseline cost is {format_inr(int(raw_mat.get('total_cost_inr') or 0))}."
                     + (f" User budget constraint in conversation: {format_inr(active_cap)}." if active_cap else "")
                 )
+        remaining_scope_est_inr = sum(
+            max(0, int(p.forecast_inr) - int(p.committed_inr))
+            for p in (cb.packages or [])
+        )
+        outstanding_po_inr = max(0, int(cb.committed_inr) - int(cb.spent_to_date_inr))
+        actual_headroom_inr = int(cb.total_budget_inr) - int(cb.forecast_at_completion_inr)
+        headroom_label = (
+            f"{format_inr(actual_headroom_inr)} projected net headroom"
+            if actual_headroom_inr >= 0
+            else f"{format_inr(abs(actual_headroom_inr))} projected net overrun (no positive headroom)"
+        )
         fallback_answer = (
-            f"Total Project Alpha budget is {format_inr(cb.total_budget_inr)} (excl. GST). "
-            f"Committed POs total {format_inr(cb.committed_inr)}, with {format_inr(cb.spent_to_date_inr)} paid to date "
-            f"({format_inr(cb.invoiced_inr)} invoiced) and {format_inr(cb.remaining_budget_inr)} uncommitted. "
-            f"Forecast cost at completion is {format_inr(cb.forecast_at_completion_inr)} "
-            f"(variance {format_inr(cb.variance_inr, signed=True)}, {cb.variance_pct:+.2f}%). "
-            f"Estimated cost of delay: {cb.cost_of_delay.display_text}."
+            f"Approved Project Alpha budget is {format_inr(cb.total_budget_inr)} (excl. GST). "
+            f"Committed POs total {format_inr(cb.committed_inr)} ({format_inr(cb.spent_to_date_inr)} paid to date, "
+            f"{format_inr(cb.invoiced_inr)} invoiced, {format_inr(outstanding_po_inr)} outstanding PO balance). "
+            f"Uncommitted budget is {format_inr(cb.remaining_budget_inr)}, of which approximately {format_inr(remaining_scope_est_inr)} "
+            f"is required for remaining unbought scope (uncommitted budget is NOT free savings). "
+            f"Baseline forecast final cost is {format_inr(cb.forecast_at_completion_inr)} "
+            f"(variance {format_inr(cb.variance_inr, signed=True)}, {cb.variance_pct:+.2f}%; {headroom_label}). "
+            f"Baseline delay-related exposure (separate from hypothetical recovery scenarios): {cb.cost_of_delay.display_text}."
             f"{active_mat_note}"
         )
         verified_cost = {
-            "total_budget_inr": format_inr(cb.total_budget_inr) + " (excl. GST)",
+            "total_approved_budget_inr": format_inr(cb.total_budget_inr) + " (excl. GST)",
             "committed_po_total_inr": format_inr(cb.committed_inr),
             "paid_to_date_inr": format_inr(cb.spent_to_date_inr),
+            "outstanding_po_balance_inr": format_inr(outstanding_po_inr),
             "invoiced_inr": format_inr(cb.invoiced_inr),
-            "remaining_uncommitted_inr": format_inr(cb.remaining_budget_inr),
-            "forecast_at_completion_inr": format_inr(cb.forecast_at_completion_inr),
-            "variance_inr": format_inr(cb.variance_inr, signed=True),
-            "variance_pct": f"{cb.variance_pct:+.2f}%",
-            "cost_of_delay": cb.cost_of_delay.display_text,
+            "uncommitted_budget_inr": format_inr(cb.remaining_budget_inr),
+            "remaining_unbought_scope_estimate_inr": format_inr(remaining_scope_est_inr),
+            "actual_available_financial_headroom_inr": headroom_label,
+            "baseline_forecast_at_completion_inr": format_inr(cb.forecast_at_completion_inr),
+            "baseline_variance_inr": format_inr(cb.variance_inr, signed=True),
+            "baseline_variance_pct": f"{cb.variance_pct:+.2f}%",
+            "baseline_delay_exposure": cb.cost_of_delay.display_text,
+            "accounting_note": "Uncommitted budget covers remaining unbought scope and must not be equated with available savings; baseline delay exposure remains until recovery is confirmed.",
             "active_material_context": active_mat_note or None,
         }
         answer, details_text = enhance_answer_with_llm(

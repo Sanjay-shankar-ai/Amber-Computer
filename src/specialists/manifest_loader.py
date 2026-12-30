@@ -133,8 +133,15 @@ class SpecialistRegistry:
 
         chosen_tool = tool_name or manifest.mcp_tools[0].name
         conn = self._build_mcp_connection(manifest)
-        client = MultiServerMCPClient({specialist_id: conn})
-        tools = await client.get_tools(server_name=specialist_id)
+        from src.utils.errors import MCPUnavailableError, sanitize_error_text
+
+        try:
+            client = MultiServerMCPClient({specialist_id: conn})
+            tools = await client.get_tools(server_name=specialist_id)
+        except Exception as exc:
+            raise MCPUnavailableError(
+                f"Specialist MCP server '{specialist_id}' is currently unavailable: {sanitize_error_text(exc)}"
+            ) from exc
 
         tool_obj = next((t for t in tools if t.name == chosen_tool), None)
         if tool_obj is None:
@@ -145,7 +152,12 @@ class SpecialistRegistry:
 
         call_args = dict(arguments)
         # Ensure active workspace data_dir is passed cleanly if accepted by the tool
-        raw = await tool_obj.ainvoke(call_args)
+        try:
+            raw = await tool_obj.ainvoke(call_args)
+        except Exception as exc:
+            raise MCPUnavailableError(
+                f"Specialist MCP tool '{specialist_id}.{chosen_tool}' failed: {sanitize_error_text(exc)}"
+            ) from exc
         if isinstance(raw, dict):
             return raw
         if isinstance(raw, list):

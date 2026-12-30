@@ -1,6 +1,7 @@
 """Unified pure-Starlette + FastMCP application factory (zero FastAPI)."""
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import uuid
@@ -11,13 +12,15 @@ from typing import Any, Optional
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
-from starlette.responses import FileResponse
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from src.api.routes.auth import LoginUserRequest, RegisterUserRequest, build_auth_router
 from src.api.routes.chat_and_project import build_chat_and_project_router
 from src.api.routes.daily_reports import build_daily_reports_router
+from src.api.routes.organizations import build_organizations_router
 from src.api.routes.sourcing_and_ecosystem import build_sourcing_and_ecosystem_router
 from src.api.routes.jobs_and_reports import (
     AdvanceDayRequest,
@@ -27,10 +30,14 @@ from src.api.routes.jobs_and_reports import (
 )
 from src.api.routes.sources import build_sources_router
 from src.api.routes.vendor_mail import build_vendor_mail_router
+from src.auth.middleware import AmberAuthMiddleware
 from src.config import Settings, get_settings
 from src.orchestrator.runner import AmberOrchestrator
 from src.orchestrator.scheduler import AmberEventScheduler
 from src.simulator.event_simulator import MultiDayEventSimulator
+from src.utils.errors import classify_backend_exception, sanitize_error_text
+
+log = logging.getLogger("amber.api")
 
 __all__ = [
     "AdvanceDayRequest",
@@ -87,14 +94,28 @@ DEMO_PRESETS = [
 class AppRuntime:
     """Holds active AmberOrchestrator and supports genuine cold-restart swaps."""
 
-    def __init__(self, settings: Settings, llm_client: Optional[Any] = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        llm_client: Optional[Any] = None,
+        *,
+        defer_db_init: bool = False,
+    ) -> None:
         self.settings = settings
         self._lock = threading.RLock()
         self.boot_id = uuid.uuid4().hex[:10]
         self._llm_client = llm_client
-        self.orchestrator = AmberOrchestrator(settings=settings, llm_client=llm_client)
+        self.orchestrator = AmberOrchestrator(
+            settings=settings,
+            llm_client=llm_client,
+            defer_db_init=defer_db_init,
+        )
         self.simulator = MultiDayEventSimulator(
-            orchestrator_factory=lambda: AmberOrchestrator(settings=settings, llm_client=llm_client),
+            orchestrator_factory=lambda: AmberOrchestrator(
+                settings=settings,
+                llm_client=llm_client,
+                defer_db_init=defer_db_init,
+            ),
             data_dir=settings.data_dir,
         )
 
@@ -111,11 +132,9 @@ def create_app(settings: Optional[Settings] = None, *, llm_client: Optional[Any]
     from src.utils.mcp_runtime import build_transport_security
 
     cfg = settings or get_settings()
-    runtime = AppRuntime(cfg, llm_client=llm_client)
-    try:
-        runtime.orchestrator.store.ensure_demo_user()
-    except Exception:
-        pass
+    # Defer blocking DB schema setup on import/boot so Starlette + /health always come up cleanly
+    # even if Supabase is transiently unreachable; first DB call initializes schema idempotently.
+    runtime = AppRuntime(cfg, llm_client=llm_client, defer_db_init=True)
     scheduler = AmberEventScheduler(runtime, interval_seconds=20)
     runtime.scheduler = scheduler  # type: ignore[attr-defined]
 
@@ -131,6 +150,13 @@ def create_app(settings: Optional[Settings] = None, *, llm_client: Optional[Any]
     async def _lifespan(_app: Starlette):
         is_serverless = bool(os.getenv("VERCEL") or os.getenv("DISABLE_SCHEDULER"))
         if not is_serverless:
+            def _warm_demo_user() -> None:
+                try:
+                    runtime.orchestrator.store.ensure_demo_user()
+                except Exception as exc:
+                    log.warning("Deferred demo-user check on startup (database unreachable): %s", sanitize_error_text(exc))
+
+            threading.Thread(target=_warm_demo_user, name="amber-demo-user-init", daemon=True).start()
             scheduler.start()
         try:
             async with session_mgr.run():
@@ -138,6 +164,10 @@ def create_app(settings: Optional[Settings] = None, *, llm_client: Optional[Any]
         finally:
             if not is_serverless:
                 scheduler.stop()
+            try:
+                runtime.orchestrator.close()
+            except Exception as exc:
+                log.debug("Orchestrator shutdown close error: %s", sanitize_error_text(exc))
 
     static_dir = Path(__file__).parent / "static"
 
@@ -151,7 +181,8 @@ def create_app(settings: Optional[Settings] = None, *, llm_client: Optional[Any]
         *build_vendor_mail_router(runtime, cfg).routes,
         *build_sourcing_and_ecosystem_router(runtime, cfg).routes,
         *build_daily_reports_router(runtime, cfg).routes,
-        *build_auth_router(runtime).routes,
+        *build_organizations_router(runtime, cfg).routes,
+        *build_auth_router(runtime, cfg).routes,
         *mcp_http_app.routes,
     ]
     if static_dir.exists():
@@ -159,26 +190,40 @@ def create_app(settings: Optional[Settings] = None, *, llm_client: Optional[Any]
         routes.append(Mount("/static", app=StaticFiles(directory=str(static_dir)), name="static"))
 
     cors_list = [o.strip() for o in cfg.cors_origins.split(",") if o.strip()] or ["*"]
-    middleware = list(getattr(mcp_http_app, "user_middleware", [])) + [
-        Middleware(
-            CORSMiddleware,
-            allow_origins=cors_list,
-            allow_methods=["*"],
-            allow_headers=["*"],
-            expose_headers=[
-                "Content-Disposition",
-                "X-Amber-Report-Id",
-                "X-Amber-State-Hash",
-                "X-Amber-Cache-Hit",
-                "mcp-session-id",
-            ],
-        )
+    cors_kwargs: dict[str, Any] = {
+        "allow_methods": ["*"],
+        "allow_headers": ["*"],
+        "allow_credentials": True,
+        "expose_headers": [
+            "Content-Disposition",
+            "X-Amber-Report-Id",
+            "X-Amber-State-Hash",
+            "X-Amber-Cache-Hit",
+            "mcp-session-id",
+        ],
+    }
+    if cors_list == ["*"]:
+        # Wildcard '*' cannot be paired with allow_credentials=True in browsers; reflect verified dev/Vercel origins safely.
+        cors_kwargs["allow_origins"] = []
+        cors_kwargs["allow_origin_regex"] = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$|^https://[a-z0-9-]+\.vercel\.app$"
+    else:
+        cors_kwargs["allow_origins"] = cors_list
+
+    middleware = [
+        Middleware(CORSMiddleware, **cors_kwargs),
+        Middleware(AmberAuthMiddleware, runtime=runtime, cfg=cfg),
+        *list(getattr(mcp_http_app, "user_middleware", [])),
     ]
+
+    async def _global_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+        status_code, payload = classify_backend_exception(exc)
+        return JSONResponse(payload, status_code=status_code)
 
     app = Starlette(
         routes=routes,
         middleware=middleware,
         lifespan=_lifespan,
+        exception_handlers={Exception: _global_exception_handler},
     )
     app.state.runtime = runtime
     return app

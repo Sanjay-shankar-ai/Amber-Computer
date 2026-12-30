@@ -352,6 +352,7 @@ class ChatQueryResponse(BaseModel):
     po_preview: Optional[dict[str, Any]] = None
     report_card: Optional[ReportCardPayload] = None
     structured_card: Optional[StructuredAnswerPayload] = None
+    follow_up_suggestions: list[str] = Field(default_factory=list)
     steps_taken: list[str] = Field(default_factory=list)
     orchestrator_job_id: Optional[str] = None
     execution_trail: list[dict[str, Any]] = Field(default_factory=list)
@@ -464,8 +465,11 @@ class ConversationMemoryState(BaseModel):
     constraints: dict[str, Any] = Field(default_factory=dict)
     last_intent: Optional[str] = None
     last_topic: Optional[str] = None
+    original_objective: Optional[str] = None
     last_recommendation: Optional[str] = None
     last_alternatives: list[dict[str, Any]] = Field(default_factory=list)
+    rejected_alternatives: list[dict[str, Any]] = Field(default_factory=list)
+    decision_history: list[dict[str, Any]] = Field(default_factory=list)
     last_tool_results: list[dict[str, Any]] = Field(default_factory=list)
     pending_approval_ids: list[str] = Field(default_factory=list)
     unresolved_questions: list[str] = Field(default_factory=list)

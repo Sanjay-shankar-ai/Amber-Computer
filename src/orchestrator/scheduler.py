@@ -49,6 +49,12 @@ class AmberEventScheduler:
             jobs = store.list_jobs()
             for j in jobs:
                 jid = str(j["job_id"])
+                status_u = str(j.get("status") or "").upper()
+                # Never auto-resume cancelled/failed jobs or jobs parked on an unresolved human approval
+                if status_u in ("CANCELLED", "FAILED"):
+                    continue
+                if status_u == "WAITING_HUMAN" and store.list_approvals(jid, status="PENDING"):
+                    continue
                 pending_events = store.get_events(jid, status="RECEIVED")
                 if not pending_events:
                     continue

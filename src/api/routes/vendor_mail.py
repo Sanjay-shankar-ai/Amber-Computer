@@ -4,10 +4,14 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from pydantic import BaseModel, Field
+from starlette.requests import Request
 
 from src.api.starlette_router import APIRouter, HTTPException, Query
-
+from src.auth.security import require_request_principal
+from src.auth.tenant import get_current_tenant_context, is_demo_project_alpha_context
 from src.config import Settings
+from src.storage.security_audit import record_security_audit
+from src.storage.tenant_store import TenantStore
 from src.tools.vendor_mail import (
     check_overdue_rfq_vendors,
     fetch_vendor_mailbox,
@@ -62,6 +66,26 @@ def build_vendor_mail_router(runtime: Any, cfg: Settings) -> APIRouter:
         folder: Optional[str] = Query(default=None),
         job_id: Optional[str] = Query(default=None),
     ) -> dict[str, Any]:
+        ctx = get_current_tenant_context()
+        if ctx is not None and not is_demo_project_alpha_context(ctx):
+            # Strict multi-tenant isolation: non-demo organizations never see Project Alpha vendor emails
+            gmail_status = TenantStore(runtime.orchestrator.store).get_workspace_gmail_status(
+                organization_id=ctx.organization_id,
+                workspace_id=ctx.workspace_id,
+            )
+            return {
+                "workspace_id": ctx.workspace_id,
+                "project_id": ctx.project_id,
+                "is_empty_workspace": True,
+                "gmail_connection": gmail_status,
+                "vendors": [],
+                "emails": [],
+                "quotations": [],
+                "barriers": [],
+                "payment_approvals": [],
+                "pending_approvals": [],
+                "unread_inbox_count": 0,
+            }
         return fetch_vendor_mailbox(
             runtime.orchestrator.store,
             cfg.data_dir,
@@ -71,20 +95,28 @@ def build_vendor_mail_router(runtime: Any, cfg: Settings) -> APIRouter:
         )
 
     @router.post("/rfq")
-    def dispatch_rfq_batch(req: SendRfqRequest) -> dict[str, Any]:
+    def dispatch_rfq_batch(req: SendRfqRequest, request: Request) -> dict[str, Any]:
+        principal = require_request_principal(request, runtime, cfg, require_workspace=True)
+        ctx = get_current_tenant_context()
+        if ctx is not None and not is_demo_project_alpha_context(ctx):
+            raise HTTPException(
+                status_code=400,
+                detail="Your organization workspace has no registered vendors yet. Add vendors before sending an RFQ batch.",
+            )
+        eff_sid = ctx.session_namespace if ctx is not None else req.session_id
         try:
             with runtime._lock:
-                job = runtime.orchestrator.store.get_job(req.job_id) or runtime.orchestrator.store.create_job(
-                    job_id=req.job_id,
+                job = runtime.orchestrator.store.get_job(eff_sid) or runtime.orchestrator.store.create_job(
+                    job_id=eff_sid,
                     objective=f"Procure {req.package_or_item}",
                     as_of_date=cfg.project_start_date,
                     sim_day=1,
                 )
-                return send_rfq_batch(
+                res = send_rfq_batch(
                     runtime.orchestrator.store,
                     cfg.data_dir,
-                    job_id=req.job_id,
-                    session_id=req.session_id,
+                    job_id=eff_sid,
+                    session_id=eff_sid,
                     package_or_item=req.package_or_item,
                     vendor_ids=req.vendor_ids,
                     budget_limit_inr=req.budget_limit_inr,
@@ -93,7 +125,22 @@ def build_vendor_mail_router(runtime: Any, cfg: Settings) -> APIRouter:
                     sim_day=int(job["current_sim_day"]),
                     as_of_date=str(job["as_of_date"]),
                 )
-        except Exception as exc:
+                record_security_audit(
+                    runtime.orchestrator.store,
+                    action="procurement.rfq_send",
+                    outcome="SUCCESS",
+                    actor_user_id=principal.user_id,
+                    actor_email=principal.email,
+                    actor_roles=(ctx.verified_roles if ctx else principal.roles),
+                    organization_id=(ctx.organization_id if ctx else None),
+                    workspace_id=(ctx.workspace_id if ctx else None),
+                    project_id=(ctx.project_id if ctx else None),
+                    resource_type="rfq_batch",
+                    resource_id=str(res.get("rfq_batch_id") or ""),
+                    metadata={"package": req.package_or_item, "vendor_count": len(req.vendor_ids)},
+                )
+                return res
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @router.post("/reply")
@@ -125,32 +172,56 @@ def build_vendor_mail_router(runtime: Any, cfg: Settings) -> APIRouter:
                     except Exception:
                         pass
                 return res
-        except Exception as exc:
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @router.post("/approve-payment")
-    def approve_po_and_send_payment(req: ApprovePaymentRequest) -> dict[str, Any]:
+    def approve_po_and_send_payment(req: ApprovePaymentRequest, request: Request) -> dict[str, Any]:
+        principal = require_request_principal(request, runtime, cfg, require_workspace=True)
+        ctx = get_current_tenant_context()
+        if ctx is not None and not is_demo_project_alpha_context(ctx):
+            raise HTTPException(
+                status_code=400,
+                detail="No pending purchase order found in this organization workspace.",
+            )
+        verified_approver = f"{principal.full_name} ({principal.email})" if principal.email else principal.full_name
+        eff_job = ctx.session_namespace if ctx is not None else req.job_id
         try:
             with runtime._lock:
-                job = runtime.orchestrator.store.get_job(req.job_id)
+                job = runtime.orchestrator.store.get_job(eff_job)
                 sim_day = int(job["current_sim_day"]) if job else 1
                 as_of = str(job["as_of_date"]) if job else cfg.project_start_date
-                return issue_po_and_payment_approval_email(
+                res = issue_po_and_payment_approval_email(
                     runtime.orchestrator.store,
                     cfg.data_dir,
-                    job_id=req.job_id,
+                    job_id=eff_job,
                     vendor_id=req.vendor_id,
                     amount_inr=req.amount_inr,
                     package_or_item=req.package_or_item,
                     po_number=req.po_number,
                     rfq_batch_id=req.rfq_batch_id,
                     approval_id=req.approval_id,
-                    approved_by=req.approved_by,
+                    approved_by=verified_approver,
                     note=req.note,
                     sim_day=sim_day,
                     as_of_date=as_of,
                 )
-        except Exception as exc:
+                record_security_audit(
+                    runtime.orchestrator.store,
+                    action="procurement.payment_approve",
+                    outcome="SUCCESS",
+                    actor_user_id=principal.user_id,
+                    actor_email=principal.email,
+                    actor_roles=(ctx.verified_roles if ctx else principal.roles),
+                    organization_id=(ctx.organization_id if ctx else None),
+                    workspace_id=(ctx.workspace_id if ctx else None),
+                    project_id=(ctx.project_id if ctx else None),
+                    resource_type="payment_approval",
+                    resource_id=str(res.get("payment_id") or req.po_number or ""),
+                    metadata={"vendor_id": req.vendor_id, "amount_inr": req.amount_inr},
+                )
+                return res
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @router.post("/check-overdue")

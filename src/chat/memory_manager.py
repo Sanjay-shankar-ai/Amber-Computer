@@ -730,8 +730,32 @@ def resolve_follow_up_context(
             f"ACTIVE RISK ASSESSMENT ({len(pr_list)} prioritized): "
             f"#1=[{r0.get('severity')}] {r0.get('title')} ({r0.get('entity_id')}, +{r0.get('schedule_impact_days')}d)"
         )
+    if memory.original_objective:
+        lines.append(f"ORIGINAL USER OBJECTIVE: {memory.original_objective[:220]}")
     if memory.last_recommendation:
         lines.append(f"PRIOR RECOMMENDATION: {memory.last_recommendation[:280]}")
+    if memory.rejected_alternatives:
+        rej_str = "; ".join(
+            f"{r.get('vendor_name') or r.get('vendor_id')} ({', '.join((r.get('rejection_reasons') or [])[:2])})"
+            for r in memory.rejected_alternatives[:4]
+            if isinstance(r, dict)
+        )
+        if rej_str:
+            lines.append(f"REJECTED ALTERNATIVES: {rej_str}")
+    if memory.decision_history:
+        latest_dec = memory.decision_history[-1]
+        if isinstance(latest_dec, dict):
+            lines.append(
+                f"LATEST RECORDED DECISION ({len(memory.decision_history)} total): "
+                f"selected={latest_dec.get('recommended_option') or 'None'}, "
+                f"approval_status={latest_dec.get('approval_status') or 'NOT_INITIATED'}, "
+                f"executed={bool(latest_dec.get('executed'))}"
+                + (
+                    f", outcome={latest_dec.get('verified_outcome')}"
+                    if latest_dec.get("verified_outcome")
+                    else ""
+                )
+            )
     if memory.pending_approval_ids:
         lines.append(f"PENDING DRAFT APPROVAL IDS: {', '.join(memory.pending_approval_ids[:4])}")
     if recent_messages:
@@ -1018,12 +1042,197 @@ def persist_turn_memory(
 
     memory.last_intent = resp.intent
     memory.last_topic = query[:160]
-    if recommendation:
-        memory.last_recommendation = recommendation[:600]
-    elif resp.answer_text and resp.intent in ("vendor_decision", "delay_analysis", "cost_budget"):
-        memory.last_recommendation = resp.answer_text[:500]
+    is_decision_review_turn = (resp.scope_note or "").startswith("Grounded in verified decision memory")
+    if not memory.original_objective and resp.intent not in ("conversational", "out_of_scope"):
+        memory.original_objective = query.strip()[:260]
+    if not is_decision_review_turn:
+        if recommendation:
+            memory.last_recommendation = recommendation[:600]
+        elif resp.answer_text and resp.intent in ("vendor_decision", "product_sourcing", "delay_analysis", "cost_budget"):
+            memory.last_recommendation = resp.answer_text[:500]
     if alternatives is not None and resp.intent not in ("vendor_info", "materials_status"):
         memory.last_alternatives = alternatives[:5]
+
+    # Track rejected alternatives & structured decision history without inventing execution outcomes
+    rejected_batch: list[dict[str, Any]] = []
+    if isinstance(sr_payload, dict):
+        for ex in (sr_payload.get("excluded_candidates") or [])[:6]:
+            if isinstance(ex, dict):
+                rejected_batch.append(
+                    {
+                        "vendor_id": str(ex.get("vendor_id") or "").upper(),
+                        "vendor_name": str(ex.get("vendor_name") or ""),
+                        "sku_id": ex.get("sku_id"),
+                        "total_landed_cost_inr": (ex.get("cost") or {}).get("total_landed_cost_inr"),
+                        "status": "NON_COMPLIANT"
+                        if (ex.get("spec_match") or {}).get("classification") == "INCOMPATIBLE"
+                        else "EXCLUDED",
+                        "rejection_reasons": list(ex.get("failed_constraints") or ["Did not satisfy mandatory criteria"]),
+                    }
+                )
+        for uv in (sr_payload.get("unverified_candidates") or [])[:4]:
+            if isinstance(uv, dict):
+                unv = list(uv.get("unverified_mandatory_specs") or ["Pending specification verification"])
+                rejected_batch.append(
+                    {
+                        "vendor_id": str(uv.get("vendor_id") or "").upper(),
+                        "vendor_name": str(uv.get("vendor_name") or ""),
+                        "sku_id": uv.get("sku_id"),
+                        "total_landed_cost_inr": (uv.get("cost") or {}).get("total_landed_cost_inr"),
+                        "status": "UNVERIFIED",
+                        "rejection_reasons": [f"Unverified mandatory spec: {', '.join(unv[:3])}"],
+                    }
+                )
+    bid_cmp = getattr(resp, "bid_comparison", None)
+    if bid_cmp is not None:
+        rec_bid_vid = getattr(bid_cmp, "recommended_vendor_id", None)
+        for b_row in getattr(bid_cmp, "bids", None) or []:
+            if rec_bid_vid and b_row.vendor_id == rec_bid_vid:
+                continue
+            reasons_b: list[str] = list(b_row.spec_flags or [])
+            if b_row.within_budget is False:
+                reasons_b.append("Exceeds approved package budget cap")
+            if b_row.meets_target_date is False:
+                reasons_b.append("Misses required target delivery date")
+            if b_row.missing_fields:
+                reasons_b.append(f"Incomplete bid ({', '.join(b_row.missing_fields[:2])})")
+            if reasons_b:
+                rejected_batch.append(
+                    {
+                        "vendor_id": b_row.vendor_id,
+                        "vendor_name": b_row.vendor_name,
+                        "bid_id": b_row.bid_id,
+                        "total_landed_cost_inr": b_row.leveled_price_inr,
+                        "status": "NON_COMPLIANT" if b_row.spec_flags else "NOT_SELECTED",
+                        "rejection_reasons": reasons_b,
+                    }
+                )
+    elif resp.intent == "vendor_decision":
+        for vrow in resp.vendors_table or []:
+            if isinstance(vrow, dict) and vrow.get("mandatory_passed") is False:
+                rejected_batch.append(
+                    {
+                        "vendor_id": str(vrow.get("vendor_id") or "").upper(),
+                        "vendor_name": str(vrow.get("vendor_name") or ""),
+                        "total_landed_cost_inr": vrow.get("total_landed_cost_inr") or vrow.get("estimated_landed_cost_inr"),
+                        "status": "EXCLUDED",
+                        "rejection_reasons": list(vrow.get("failed_constraints") or ["Did not satisfy project constraints"]),
+                    }
+                )
+    if rejected_batch:
+        memory.rejected_alternatives = rejected_batch[:8]
+
+    # Record structured decision snapshot on substantive decision turns
+    has_substantive_decision = (
+        resp.intent in ("product_sourcing", "vendor_decision", "delay_analysis")
+        and (
+            bool(rec_offers)
+            or bid_cmp is not None
+            or bool(getattr(resp, "risk_assessment", None))
+            or bool(getattr(resp, "po_preview", None))
+            or bool(rejected_batch)
+        )
+    )
+    if has_substantive_decision:
+        sel_name: Optional[str] = None
+        sel_reasons: list[str] = []
+        alts_considered: list[dict[str, Any]] = []
+        if isinstance(sr_payload, dict) and sr_payload.get("options"):
+            top_opt = sr_payload["options"][0]
+            top_c = top_opt.get("candidate") or {}
+            sel_name = f"{top_c.get('vendor_name') or ''} ({top_c.get('vendor_id') or ''})".strip()
+            if top_opt.get("rationale"):
+                sel_reasons.append(str(top_opt["rationale"]))
+            for o in sr_payload["options"][:4]:
+                oc = o.get("candidate") or {}
+                alts_considered.append(
+                    {
+                        "title": o.get("title"),
+                        "vendor_id": oc.get("vendor_id"),
+                        "vendor_name": oc.get("vendor_name"),
+                        "sku_id": oc.get("sku_id"),
+                        "pre_tax_total_inr": (oc.get("cost") or {}).get("pre_tax_total_inr"),
+                        "total_landed_cost_inr": (oc.get("cost") or {}).get("total_landed_cost_inr"),
+                        "estimated_delivery_date": (oc.get("delivery") or {}).get("estimated_delivery_date"),
+                    }
+                )
+        elif bid_cmp is not None:
+            if bid_cmp.recommended_vendor_name:
+                sel_name = f"{bid_cmp.recommended_vendor_name} ({bid_cmp.recommended_vendor_id or ''})".strip()
+            if bid_cmp.rationale:
+                sel_reasons.append(str(bid_cmp.rationale)[:320])
+            for b_row in (bid_cmp.bids or [])[:5]:
+                alts_considered.append(
+                    {
+                        "vendor_id": b_row.vendor_id,
+                        "vendor_name": b_row.vendor_name,
+                        "bid_id": b_row.bid_id,
+                        "total_landed_cost_inr": b_row.leveled_price_inr,
+                        "estimated_delivery_date": b_row.quoted_delivery_date,
+                        "status_label": b_row.status_label,
+                    }
+                )
+        elif rec_offers:
+            o0 = rec_offers[0]
+            sel_name = f"{o0.get('vendor_name') or ''} ({o0.get('vendor_id') or ''})".strip()
+            alts_considered = rec_offers[:4]
+        elif getattr(resp, "po_preview", None):
+            pp0 = resp.po_preview or {}
+            sel_name = f"{pp0.get('vendor_name') or ''} ({pp0.get('vendor_id') or ''})".strip()
+            sel_reasons.append("Selected for Purchase Order preview pending human confirmation.")
+
+        sent_drafts = [d for d in (resp.email_drafts or []) if d.status == "SENT"]
+        pending_drafts = [d for d in (resp.email_drafts or []) if d.status == "PENDING"]
+        approval_status = (
+            "EXECUTED"
+            if sent_drafts
+            else ("PENDING_APPROVAL" if (pending_drafts or getattr(resp, "po_preview", None)) else "RECOMMENDED_NOT_EXECUTED")
+        )
+        outstanding: list[str] = []
+        if pending_drafts:
+            outstanding.append(f"{len(pending_drafts)} drafted supplier email(s) awaiting human approval")
+        if getattr(resp, "po_preview", None):
+            outstanding.append("Purchase Order preview awaiting authorized confirmation")
+        if not sent_drafts and not pending_drafts and sel_name:
+            outstanding.append("No RFQ, email, or PO has been dispatched yet")
+
+        evidence_refs = [
+            f"{getattr(c, 'document', '')} ({getattr(c, 'locator', '')})".strip()
+            for c in (resp.citations or [])[:5]
+        ]
+        dec_entry = {
+            "timestamp": utc_now_iso(),
+            "objective": query.strip()[:220],
+            "intent": resp.intent,
+            "material_ids": list(dict.fromkeys(mats))[:4],
+            "recommended_option": sel_name,
+            "selection_reasons": sel_reasons[:3],
+            "alternatives_considered": alts_considered[:5],
+            "rejected_alternatives": rejected_batch[:6],
+            "budget_limit_inr": memory.budget_limit_inr,
+            "delivery_deadline": memory.delivery_deadline,
+            "supporting_evidence": [e for e in evidence_refs if e],
+            "approval_status": approval_status,
+            "executed": bool(sent_drafts),
+            "verified_outcome": (
+                f"Dispatched {len(sent_drafts)} approved email(s)" if sent_drafts else None
+            ),
+            "outstanding_actions": outstanding,
+        }
+        history = list(memory.decision_history or [])
+        history.append(dec_entry)
+        memory.decision_history = history[-8:]
+    elif resp.intent == "vendor_followup_email" and memory.decision_history:
+        # Update latest decision record truthfully if an actual approved send just occurred
+        sent_cnt = sum(1 for d in (resp.email_drafts or []) if d.status == "SENT")
+        if sent_cnt > 0 or (resp.scope_note and "idempotent email dispatch" in resp.scope_note.lower() and "**Sent**" in (resp.answer_text or "")):
+            last_dec = dict(memory.decision_history[-1])
+            last_dec["approval_status"] = "EXECUTED"
+            last_dec["executed"] = True
+            last_dec["verified_outcome"] = resp.answer_text[:220]
+            last_dec["outstanding_actions"] = ["Await supplier quotation / delivery confirmation"]
+            memory.decision_history[-1] = last_dec
+
     if getattr(resp, "vendor_ranking", None):
         memory.last_vendor_ranking = resp.vendor_ranking
     if getattr(resp, "risk_assessment", None):

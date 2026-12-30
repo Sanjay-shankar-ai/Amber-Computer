@@ -1,13 +1,16 @@
-"""Gemini-first, provider-agnostic LLM layer (#5C):
-- Startup model availability check via google-genai models.list()
-- Native Pydantic response_schema structured output + 1 repair retry + human escalation error
-- Exponential backoff on 429/5xx + concurrency semaphore + on-disk deterministic response cache
-- Explicit strong->cheap fallback with confidence penalty & mandatory ActionLogger audit record
-- Multimodal Gemini PDF page extraction fallback for pages where local pdfplumber fails
+"""Dual-Provider (Gemini + Groq) Four-Level Intelligent LLM Router:
+- Centralized 3-LLM-tier routing (low / medium / high) + Level 0 deterministic fast paths
+- Separate per-tier primary & fallback (provider, model) assignments across Gemini and Groq
+- Capability-preserving cross-provider fallback (HIGH never silently downgrades to LOW)
+- Bounded 1-step adaptive escalation (low -> medium, medium -> high) on structured validation failure
+- Task-specific generation parameters (temperature, max_output_tokens, timeout, model-safe reasoning)
+- Per-(provider, model) & provider-level quota cooldowns, bounded retries, single-flight deduplication,
+  on-disk deterministic cache, and sanitized telemetry recording actual provider/model/usage
 """
 from __future__ import annotations
 
 import json
+import logging
 import os
 import random
 import re
@@ -23,20 +26,29 @@ from pydantic import BaseModel, ValidationError
 from src.config import Settings
 from src.llm.cache import DiskResponseCache
 from src.llm.pricing import estimate_cost_usd
+from src.llm.routing import (
+    LLMTier,
+    TaskProfile,
+    get_task_profile,
+    next_escalation_tier,
+    normalize_tier,
+)
 from src.schemas.common import LLMCallTelemetry
 from src.storage.action_logger import ActionLogger
 from src.storage.db import StateStore
 
+log = logging.getLogger("amber.llm")
+
 T = TypeVar("T", bound=BaseModel)
-Tier = Literal["strong", "cheap"]
+Tier = Literal["low", "medium", "high", "strong", "cheap"]
 
 
 class ModelUnavailableError(RuntimeError):
-    """Raised on startup if configured LLM_STRONG_MODEL or LLM_CHEAP_MODEL is unavailable to the API key."""
+    """Raised on startup if a configured provider model is unavailable to the active API key."""
 
 
 class StructuredOutputEscalationError(RuntimeError):
-    """Raised after Pydantic structured validation fails twice (initial + 1 repair retry) -> escalate to human."""
+    """Raised after Pydantic structured validation fails after repair/fallback -> escalate to human."""
 
     def __init__(self, schema_name: str, error_detail: str, raw_output: str) -> None:
         super().__init__(f"Structured output validation failed for {schema_name} after repair retry: {error_detail}")
@@ -81,7 +93,25 @@ def _is_retryable_status(err_str: str) -> bool:
             "timeout",
             "timed out",
             "overloaded",
+            "connection reset",
+            "temporarily",
+            "empty llm response",
+            "interrupted",
+            "incomplete",
+            "not found",
+            "404",
+            "decommissioned",
+            "deprecated",
+            "model_not_found",
         )
+    )
+
+
+def _is_model_unavailable_error(err_str: str) -> bool:
+    low = err_str.lower()
+    return any(
+        tok in low
+        for tok in ("404", "not found", "model_not_found", "decommissioned", "deprecated", "does not exist")
     )
 
 
@@ -98,6 +128,18 @@ def _schema_has_freeform_dict(schema_dict: Any) -> bool:
     return False
 
 
+def _supports_groq_reasoning_effort(model_name: str) -> bool:
+    """Only OpenAI GPT-OSS models on Groq accept `reasoning_effort`; Llama models reject it."""
+    low = (model_name or "").strip().lower()
+    return "gpt-oss" in low
+
+
+def _supports_gemini_thinking_level(model_name: str) -> bool:
+    """Gemini 4 and Gemini 3.5+/3.8 Flash models support `thinking_level` (`low`/`medium`/`high`)."""
+    low = (model_name or "").strip().lower()
+    return low.startswith(("gemini-4-", "gemini-3.8-", "gemini-3.6-", "gemini-3.5-"))
+
+
 class BaseLLMClient(ABC):
     """Protocol implemented by LLMRouter (and test doubles in pytest)."""
 
@@ -112,7 +154,12 @@ class BaseLLMClient(ABC):
         job_id: str,
         node_name: str,
         step_id: Optional[str] = None,
-        temperature: float = 0.1,
+        temperature: Optional[float] = None,
+        role: Optional[str] = None,
+        max_output_tokens: Optional[int] = None,
+        timeout_seconds: Optional[float] = None,
+        reasoning_effort: Optional[Literal["low", "medium", "high"]] = None,
+        allow_escalation: bool = False,
     ) -> T:
         ...
 
@@ -126,20 +173,25 @@ class BaseLLMClient(ABC):
         job_id: str,
         node_name: str,
         step_id: Optional[str] = None,
-        temperature: float = 0.2,
+        temperature: Optional[float] = None,
+        role: Optional[str] = None,
+        max_output_tokens: Optional[int] = None,
+        timeout_seconds: Optional[float] = None,
+        reasoning_effort: Optional[Literal["low", "medium", "high"]] = None,
     ) -> str:
         ...
 
     def consume_degradation_penalty(self, job_id: str) -> tuple[float, list[str]]:
-        """Return (confidence_penalty, reasons) accumulated for job_id if strong->cheap fallback occurred."""
+        """Return (confidence_penalty, reasons) accumulated for job_id if cross-tier degradation occurred."""
         return 0.0, []
 
     def extract_pdf_page_multimodal(
         self,
         *,
         image_bytes: bytes,
-        document: str,
-        page_num: int,
+        document: str = "uploaded.pdf",
+        page_num: int = 1,
+        prompt: Optional[str] = None,
         job_id: str = "pdf-fallback",
     ) -> str:
         """Optional multimodal PDF page extraction for pages where local pdfplumber fails."""
@@ -147,7 +199,7 @@ class BaseLLMClient(ABC):
 
 
 class LLMRouter(BaseLLMClient):
-    """Gemini-first LLM router with startup model checks, cache, backoff, concurrency cap, and non-silent fallback."""
+    """Dual-provider (Gemini + Groq) intelligent 4-level router with capability-aware fallback & telemetry."""
 
     def __init__(
         self,
@@ -163,16 +215,22 @@ class LLMRouter(BaseLLMClient):
             settings.llm_cache_dir, enabled=settings.llm_cache_enabled
         )
         self._semaphore = threading.BoundedSemaphore(settings.llm_max_concurrency)
+        self._client_lock = threading.Lock()
         self._google_client: Any = None
-        self._lc_clients: dict[tuple[str, float], Any] = {}
+        self._lc_clients: dict[tuple[str, str, float], Any] = {}
         self._degradations: dict[str, list[dict[str, Any]]] = {}
-        self._degradation_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._provider_cooldown_until: dict[str, float] = {}
-        self._validated_models: Optional[list[str]] = None
+        self._model_cooldown_until: dict[tuple[str, str], float] = {}
+        self._validated_models_by_provider: dict[str, list[str]] = {}
+        # Single-flight request coalescing prevents duplicate concurrent upstream API calls
+        self._inflight_lock = threading.Lock()
+        self._inflight: dict[str, dict[str, Any]] = {}
+        self.last_call_metadata: dict[str, Any] = {}
 
     @staticmethod
     def _is_quota_exhausted(err_s: str) -> bool:
-        """True only for daily quota exhaustion (retrying within seconds cannot succeed)."""
+        """True for daily/billing quota exhaustion where short retries cannot succeed."""
         low = err_s.lower()
         return any(
             tok in low
@@ -183,188 +241,225 @@ class LLMRouter(BaseLLMClient):
                 "(rpd)",
                 "per day",
                 "daily quota",
+                "quota exceeded",
+                "insufficient_quota",
+                "billing",
             )
         )
 
-    def _set_provider_cooldown(self, provider: str, seconds: float = 60.0) -> None:
-        with self._degradation_lock:
+    def _set_provider_cooldown(self, provider: str, seconds: float = 90.0) -> None:
+        with self._state_lock:
             self._provider_cooldown_until[provider] = max(
                 self._provider_cooldown_until.get(provider, 0.0),
                 time.monotonic() + seconds,
             )
 
-    def _is_provider_cooled_down(self, provider: str) -> bool:
-        with self._degradation_lock:
-            return self._provider_cooldown_until.get(provider, 0.0) > time.monotonic()
+    def _set_model_cooldown(self, provider: str, model: str, seconds: float = 30.0) -> None:
+        with self._state_lock:
+            key = (provider, model)
+            self._model_cooldown_until[key] = max(
+                self._model_cooldown_until.get(key, 0.0),
+                time.monotonic() + seconds,
+            )
+
+    def _is_route_cooled_down(self, provider: str, model: str) -> bool:
+        now = time.monotonic()
+        with self._state_lock:
+            if self._provider_cooldown_until.get(provider, 0.0) > now:
+                return True
+            if self._model_cooldown_until.get((provider, model), 0.0) > now:
+                return True
+            return False
+
+    def route_for_tier(self, tier: Tier) -> tuple[tuple[str, str], tuple[str, str]]:
+        """Resolve ((primary_provider, primary_model), (fallback_provider, fallback_model)) for a tier."""
+        return self.settings.get_tier_routes(tier)
 
     def model_for_tier(self, tier: Tier) -> str:
-        return self.settings.strong_model if tier == "strong" else self.settings.cheap_model
+        """Return primary model name for the requested tier (backward-compatible helper)."""
+        (prim_prov, prim_model), (fb_prov, fb_model) = self.route_for_tier(tier)
+        if self.settings.has_provider_key(prim_prov):
+            return prim_model
+        if self.settings.has_provider_key(fb_prov):
+            return fb_model
+        return prim_model
+
+    def _build_candidates_for_tier(self, tier: LLMTier) -> list[tuple[str, str]]:
+        """Return ordered capability-equivalent (provider, model) candidates for the requested tier.
+
+        STRICT CAPABILITY INVARIANT:
+        - `high` ONLY uses high-tier primary + high-tier fallback (NEVER silently degrades to `low`).
+        - `medium` ONLY uses medium-tier primary + medium-tier fallback (NEVER silently degrades to `low`).
+        - `low` uses low-tier primary + low-tier fallback.
+        """
+        primary, fallback = self.settings.get_tier_routes(tier)
+        raw: list[tuple[str, str]] = []
+        for prov, model in (primary, fallback):
+            if prov and model and (prov, model) not in raw and self.settings.has_provider_key(prov):
+                raw.append((prov, model))
+        if not raw:
+            # Fallback to configured default provider if keys are injected only in mock/test environments
+            raw.append(primary)
+            if fallback != primary:
+                raw.append(fallback)
+        # Prefer non-cooled-down routes first; retain cooled-down routes only if all routes are cooled down
+        ready = [r for r in raw if not self._is_route_cooled_down(r[0], r[1])]
+        return ready if ready else raw
 
     def _sanitize_error(self, msg: str) -> str:
-        """Ensure API keys NEVER leak into logs or exception messages."""
+        """Ensure API keys NEVER leak into logs, audit records, or exception messages."""
         out = msg
         for k, tag in (
             (self.settings.google_api_key or "", "[REDACTED_GEMINI_KEY]"),
             (self.settings.groq_api_key or "", "[REDACTED_GROQ_KEY]"),
             (self.settings.openai_api_key or "", "[REDACTED_OPENAI_KEY]"),
+            (self.settings.anthropic_api_key or "", "[REDACTED_ANTHROPIC_KEY]"),
+            (self.settings.openrouter_api_key or "", "[REDACTED_OPENROUTER_KEY]"),
         ):
             if k and len(k) > 6 and k in out:
                 out = out.replace(k, tag)
+        # Redact any raw Bearer / gsk_ / AQ. / AIza patterns defensively
+        out = re.sub(r"\b(gsk_[A-Za-z0-9_-]{8,}|AQ\.[A-Za-z0-9._-]{10,}|AIza[A-Za-z0-9_-]{10,})\b", "[REDACTED_KEY]", out)
         return out
 
     def _get_google_client(self) -> Any:
-        if self._google_client is None:
-            from google import genai
-            from google.genai import types
+        if self._google_client is not None:
+            return self._google_client
+        with self._client_lock:
+            if self._google_client is None:
+                from google import genai
+                from google.genai import types
 
-            api_key = self.settings.google_api_key
-            if not api_key:
-                raise RuntimeError("GEMINI_API_KEY is not set in environment/.env.")
-            retry_opts = (
-                types.HttpRetryOptions(attempts=1)
-                if hasattr(types, "HttpRetryOptions")
-                else None
-            )
-            http_opts = (
-                types.HttpOptions(timeout=12000, retry_options=retry_opts)
-                if retry_opts is not None
-                else types.HttpOptions(timeout=12000)
-            )
-            use_vertex = os.getenv("GOOGLE_USE_VERTEXAI", "").lower() in ("1", "true", "yes")
-            if use_vertex:
-                self._google_client = genai.Client(vertexai=True, api_key=api_key, http_options=http_opts)
-            else:
-                self._google_client = genai.Client(api_key=api_key, http_options=http_opts)
-        return self._google_client
+                api_key = self.settings.google_api_key
+                if not api_key:
+                    raise RuntimeError("GEMINI_API_KEY is not set in environment/.env.")
+                retry_opts = (
+                    types.HttpRetryOptions(attempts=1)
+                    if hasattr(types, "HttpRetryOptions")
+                    else None
+                )
+                http_opts = (
+                    types.HttpOptions(timeout=30000, retry_options=retry_opts)
+                    if retry_opts is not None
+                    else types.HttpOptions(timeout=30000)
+                )
+                use_vertex = os.getenv("GOOGLE_USE_VERTEXAI", "").lower() in ("1", "true", "yes")
+                if use_vertex:
+                    self._google_client = genai.Client(vertexai=True, api_key=api_key, http_options=http_opts)
+                else:
+                    self._google_client = genai.Client(api_key=api_key, http_options=http_opts)
+            return self._google_client
 
     def validate_configured_models(self) -> list[str]:
-        """List models available to the active provider key on startup; fail clearly if configured model is unavailable."""
-        if self.settings.llm_provider == "groq":
-            if self._validated_models is not None:
-                return self._validated_models
-            api_key = self.settings.groq_api_key
-            if not api_key:
-                raise ModelUnavailableError("GROQ_API_KEY is not set in environment/.env.")
-            req = urllib.request.Request(
-                "https://api.groq.com/openai/v1/models",
-                headers={"Authorization": f"Bearer {api_key}", "User-Agent": "amber-client/1.0"},
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-            except Exception as exc:
-                raise ModelUnavailableError(
-                    f"Failed to list Groq models on startup: {self._sanitize_error(str(exc))}"
-                ) from exc
-            available = sorted({str(m.get("id", "")) for m in (payload.get("data") or []) if m.get("id")})
-            missing = [
-                (env_name, model_id)
-                for env_name, model_id in (
-                    ("LLM_STRONG_MODEL", self.settings.strong_model),
-                    ("LLM_CHEAP_MODEL", self.settings.cheap_model),
+        """Validate configured tier models across active Gemini & Groq providers on startup."""
+        all_available: list[str] = []
+        configured_by_provider: dict[str, set[str]] = {"google": set(), "groq": set()}
+        for t in ("low", "medium", "high"):
+            (pp, pm), (fp, fm) = self.settings.get_tier_routes(t)
+            if pp in configured_by_provider:
+                configured_by_provider[pp].add(pm)
+            if fp in configured_by_provider:
+                configured_by_provider[fp].add(fm)
+
+        if self.settings.groq_api_key and configured_by_provider["groq"]:
+            if "groq" not in self._validated_models_by_provider:
+                req = urllib.request.Request(
+                    "https://api.groq.com/openai/v1/models",
+                    headers={
+                        "Authorization": f"Bearer {self.settings.groq_api_key}",
+                        "User-Agent": "amber-client/1.0",
+                    },
                 )
-                if model_id not in available
-            ]
-            if missing:
-                details = ", ".join(f"{env}='{mid}'" for env, mid in missing)
-                raise ModelUnavailableError(
-                    f"Configured Groq model(s) unavailable for this API key: {details}. "
-                    f"Available Groq models: {available[:15]}"
+                try:
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        payload = json.loads(resp.read().decode("utf-8"))
+                    avail_groq = sorted(
+                        {str(m.get("id", "")) for m in (payload.get("data") or []) if m.get("id")}
+                    )
+                    self._validated_models_by_provider["groq"] = avail_groq
+                    missing = sorted(m for m in configured_by_provider["groq"] if m not in avail_groq)
+                    if missing:
+                        log.warning("Configured Groq model(s) not listed for active key: %s", missing)
+                except Exception as exc:
+                    log.warning("Startup Groq model check skipped: %s", self._sanitize_error(str(exc)))
+            all_available.extend(self._validated_models_by_provider.get("groq", []))
+
+        if self.settings.google_api_key and configured_by_provider["google"]:
+            if "google" not in self._validated_models_by_provider:
+                try:
+                    client = self._get_google_client()
+                    raw_models = list(client.models.list())
+                    avail_google = sorted(
+                        {
+                            str(getattr(m, "name", "")).removeprefix("models/")
+                            for m in raw_models
+                            if getattr(m, "name", None)
+                        }
+                    )
+                    self._validated_models_by_provider["google"] = avail_google
+                    missing = sorted(
+                        m for m in configured_by_provider["google"] if m.removeprefix("models/") not in avail_google
+                    )
+                    if missing:
+                        log.warning("Configured Gemini model(s) not listed for active key: %s", missing)
+                except Exception as exc:
+                    log.warning("Startup Gemini model check skipped: %s", self._sanitize_error(str(exc)))
+            all_available.extend(self._validated_models_by_provider.get("google", []))
+
+        return all_available
+
+    def _get_langchain_model(self, provider: str, model_name: str, temperature: float) -> Any:
+        cache_key = (provider, model_name, temperature)
+        with self._client_lock:
+            if cache_key in self._lc_clients:
+                return self._lc_clients[cache_key]
+
+            if provider == "openai":
+                from langchain_openai import ChatOpenAI
+
+                if not self.settings.openai_api_key:
+                    raise RuntimeError("OPENAI_API_KEY is not set in environment/.env.")
+                client = ChatOpenAI(
+                    model=model_name,
+                    api_key=self.settings.openai_api_key,
+                    base_url=self.settings.llm_base_url or None,
+                    temperature=temperature,
                 )
-            self._validated_models = available
-            return available
+            elif provider == "openrouter":
+                from langchain_openai import ChatOpenAI
 
-        if self.settings.llm_provider != "google":
-            return [self.settings.strong_model, self.settings.cheap_model]
-        if self._validated_models is not None:
-            return self._validated_models
+                if not self.settings.openrouter_api_key:
+                    raise RuntimeError("OPENROUTER_API_KEY is not set in environment/.env.")
+                client = ChatOpenAI(
+                    model=model_name,
+                    api_key=self.settings.openrouter_api_key,
+                    base_url=self.settings.llm_base_url or "https://openrouter.ai/api/v1",
+                    temperature=temperature,
+                )
+            elif provider == "openai_compatible":
+                from langchain_openai import ChatOpenAI
 
-        client = self._get_google_client()
-        try:
-            raw_models = list(client.models.list())
-        except Exception as exc:
-            raise ModelUnavailableError(
-                f"Failed to list Gemini models on startup: {self._sanitize_error(str(exc))}"
-            ) from exc
+                client = ChatOpenAI(
+                    model=model_name,
+                    api_key=self.settings.openai_api_key or "not-required",
+                    base_url=self.settings.llm_base_url,
+                    temperature=temperature,
+                )
+            elif provider == "anthropic":
+                from langchain_anthropic import ChatAnthropic
 
-        available = sorted(
-            {
-                str(getattr(m, "name", "")).removeprefix("models/")
-                for m in raw_models
-                if getattr(m, "name", None)
-            }
-        )
-        missing = [
-            (env_name, model_id)
-            for env_name, model_id in (
-                ("LLM_STRONG_MODEL", self.settings.strong_model),
-                ("LLM_CHEAP_MODEL", self.settings.cheap_model),
-            )
-            if model_id.removeprefix("models/") not in available
-        ]
-        if missing:
-            gemini_choices = [m for m in available if "gemini" in m.lower()][:15]
-            details = ", ".join(f"{env}='{mid}'" for env, mid in missing)
-            raise ModelUnavailableError(
-                f"Configured Gemini model(s) unavailable for this API key: {details}. "
-                f"Available Gemini models: {gemini_choices}"
-            )
+                if not self.settings.anthropic_api_key:
+                    raise RuntimeError("ANTHROPIC_API_KEY is not set in environment/.env.")
+                client = ChatAnthropic(
+                    model=model_name,
+                    api_key=self.settings.anthropic_api_key,
+                    temperature=temperature,
+                )
+            else:
+                raise ValueError(f"Unsupported provider: {provider}")
 
-        self._validated_models = available
-        return available
-
-    def _get_langchain_model(self, model_name: str, temperature: float) -> Any:
-        cache_key = (model_name, temperature)
-        if cache_key in self._lc_clients:
-            return self._lc_clients[cache_key]
-
-        provider = self.settings.llm_provider
-        if provider == "openai":
-            from langchain_openai import ChatOpenAI
-
-            if not self.settings.openai_api_key:
-                raise RuntimeError("OPENAI_API_KEY is not set in environment/.env.")
-            client = ChatOpenAI(
-                model=model_name,
-                api_key=self.settings.openai_api_key,
-                base_url=self.settings.llm_base_url or None,
-                temperature=temperature,
-            )
-        elif provider == "openrouter":
-            from langchain_openai import ChatOpenAI
-
-            if not self.settings.openrouter_api_key:
-                raise RuntimeError("OPENROUTER_API_KEY is not set in environment/.env.")
-            client = ChatOpenAI(
-                model=model_name,
-                api_key=self.settings.openrouter_api_key,
-                base_url=self.settings.llm_base_url or "https://openrouter.ai/api/v1",
-                temperature=temperature,
-            )
-        elif provider == "openai_compatible":
-            from langchain_openai import ChatOpenAI
-
-            client = ChatOpenAI(
-                model=model_name,
-                api_key=self.settings.openai_api_key or "not-required",
-                base_url=self.settings.llm_base_url,
-                temperature=temperature,
-            )
-        elif provider == "anthropic":
-            from langchain_anthropic import ChatAnthropic
-
-            if not self.settings.anthropic_api_key:
-                raise RuntimeError("ANTHROPIC_API_KEY is not set in environment/.env.")
-            client = ChatAnthropic(
-                model=model_name,
-                api_key=self.settings.anthropic_api_key,
-                temperature=temperature,
-            )
-        else:
-            raise ValueError(f"Unsupported provider: {provider}")
-
-        self._lc_clients[cache_key] = client
-        return client
+            self._lc_clients[cache_key] = client
+            return client
 
     def _call_groq_single(
         self,
@@ -374,6 +469,9 @@ class LLMRouter(BaseLLMClient):
         user_prompt: str,
         temperature: float,
         json_mode: bool,
+        max_output_tokens: int,
+        timeout_seconds: float,
+        reasoning_effort: Optional[Literal["low", "medium", "high"]] = None,
     ) -> tuple[str, int, int, int]:
         api_key = self.settings.groq_api_key
         if not api_key:
@@ -387,10 +485,11 @@ class LLMRouter(BaseLLMClient):
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": temperature,
-            "max_tokens": 2048,
+            "max_tokens": int(max_output_tokens),
         }
-        if "gpt-oss" in model_name.lower():
-            payload["reasoning_effort"] = "low"
+        # Only attach reasoning_effort on models that support it (GPT-OSS); Llama models reject it
+        if _supports_groq_reasoning_effort(model_name):
+            payload["reasoning_effort"] = reasoning_effort or "low"
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
         req = urllib.request.Request(
@@ -404,21 +503,27 @@ class LLMRouter(BaseLLMClient):
         )
         t0 = time.perf_counter()
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with urllib.request.urlopen(req, timeout=max(5.0, float(timeout_seconds))) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="ignore")
             raise RuntimeError(f"Groq HTTP {exc.code}: {self._sanitize_error(err_body[:400])}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise RuntimeError(f"Groq network/timeout error: {self._sanitize_error(str(exc)[:300])}") from exc
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         choices = body.get("choices") or []
-        msg = (choices[0].get("message") or {}) if choices else {}
+        choice0 = choices[0] if choices else {}
+        finish_reason = str(choice0.get("finish_reason") or "").lower()
+        msg = choice0.get("message") or {}
         text = str(msg.get("content") or "")
+        if finish_reason == "length" and json_mode and not text.rstrip().endswith("}"):
+            raise RuntimeError("Incomplete truncated JSON response returned by Groq (finish_reason=length).")
         usage = body.get("usage") or {}
         p_tok = int(usage.get("prompt_tokens", 0) or 0)
         c_tok = int(usage.get("completion_tokens", 0) or 0)
         return text, p_tok, c_tok, elapsed_ms
 
-    def _single_provider_call(
+    def _call_google_single(
         self,
         *,
         model_name: str,
@@ -426,14 +531,65 @@ class LLMRouter(BaseLLMClient):
         user_prompt: str,
         temperature: float,
         json_mode: bool,
+        response_schema: Optional[Type[BaseModel]],
+        max_output_tokens: int,
+        reasoning_effort: Optional[Literal["low", "medium", "high"]] = None,
+    ) -> tuple[str, int, int, int]:
+        from google.genai import types
+
+        client = self._get_google_client()
+        cfg_kwargs: dict[str, Any] = {
+            "system_instruction": system_prompt,
+            "temperature": temperature,
+            "max_output_tokens": int(max_output_tokens),
+        }
+        if json_mode:
+            cfg_kwargs["response_mime_type"] = "application/json"
+            if response_schema is not None and not _schema_has_freeform_dict(
+                response_schema.model_json_schema()
+            ):
+                cfg_kwargs["response_schema"] = response_schema
+
+        # Apply thinking_level ONLY when both model and installed google-genai SDK support it
+        if reasoning_effort and _supports_gemini_thinking_level(model_name):
+            tc_cls = getattr(types, "ThinkingConfig", None)
+            if tc_cls is not None:
+                fields = getattr(tc_cls, "model_fields", {}) or {}
+                if "thinking_level" in fields and reasoning_effort in ("low", "medium", "high"):
+                    try:
+                        cfg_kwargs["thinking_config"] = tc_cls(thinking_level=reasoning_effort)
+                    except Exception:
+                        pass
+
+        t0 = time.perf_counter()
+        resp = client.models.generate_content(
+            model=model_name,
+            contents=user_prompt,
+            config=types.GenerateContentConfig(**cfg_kwargs),
+        )
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        text = resp.text or ""
+        usage = getattr(resp, "usage_metadata", None)
+        p_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
+        c_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
+        return text, p_tok, c_tok, elapsed_ms
+
+    def _single_provider_call(
+        self,
+        *,
+        provider: str,
+        model_name: str,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float,
+        json_mode: bool,
+        max_output_tokens: int,
+        timeout_seconds: float,
+        reasoning_effort: Optional[Literal["low", "medium", "high"]] = None,
         response_schema: Optional[Type[BaseModel]] = None,
-        provider_override: Optional[str] = None,
     ) -> tuple[str, int, int, int]:
         """Perform one semaphore-bounded live API call and return (text, prompt_toks, comp_toks, latency_ms)."""
-        provider = provider_override or self.settings.llm_provider
-
         with self._semaphore:
-            t0 = time.perf_counter()
             if provider == "groq":
                 return self._call_groq_single(
                     model_name=model_name,
@@ -441,37 +597,26 @@ class LLMRouter(BaseLLMClient):
                     user_prompt=user_prompt,
                     temperature=temperature,
                     json_mode=json_mode,
+                    max_output_tokens=max_output_tokens,
+                    timeout_seconds=timeout_seconds,
+                    reasoning_effort=reasoning_effort,
                 )
             if provider == "google":
-                from google.genai import types
-
-                client = self._get_google_client()
-                cfg_kwargs: dict[str, Any] = {
-                    "system_instruction": system_prompt,
-                    "temperature": temperature,
-                }
-                if json_mode:
-                    cfg_kwargs["response_mime_type"] = "application/json"
-                    if response_schema is not None and not _schema_has_freeform_dict(
-                        response_schema.model_json_schema()
-                    ):
-                        cfg_kwargs["response_schema"] = response_schema
-
-                resp = client.models.generate_content(
-                    model=model_name,
-                    contents=user_prompt,
-                    config=types.GenerateContentConfig(**cfg_kwargs),
+                return self._call_google_single(
+                    model_name=model_name,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    temperature=temperature,
+                    json_mode=json_mode,
+                    response_schema=response_schema,
+                    max_output_tokens=max_output_tokens,
+                    reasoning_effort=reasoning_effort,
                 )
-                elapsed_ms = int((time.perf_counter() - t0) * 1000)
-                text = resp.text or ""
-                usage = getattr(resp, "usage_metadata", None)
-                p_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
-                c_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
-                return text, p_tok, c_tok, elapsed_ms
 
+            t0 = time.perf_counter()
             from langchain_core.messages import HumanMessage, SystemMessage
 
-            model = self._get_langchain_model(model_name, temperature)
+            model = self._get_langchain_model(provider, model_name, temperature)
             if json_mode and provider in ("openai", "openrouter", "openai_compatible"):
                 model = model.bind(response_format={"type": "json_object"})
             resp = model.invoke([SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)])
@@ -490,67 +635,73 @@ class LLMRouter(BaseLLMClient):
     def _call_with_backoff(
         self,
         *,
+        provider: str,
         model_name: str,
         system_prompt: str,
         user_prompt: str,
         temperature: float,
         json_mode: bool,
+        max_output_tokens: int,
+        timeout_seconds: float,
+        reasoning_effort: Optional[Literal["low", "medium", "high"]] = None,
         response_schema: Optional[Type[BaseModel]] = None,
-        provider_override: Optional[str] = None,
     ) -> tuple[str, int, int, int]:
-        """Wrap provider call with exponential backoff + jitter on 429/5xx."""
-        max_retries = self.settings.llm_max_retries
+        """Bounded exponential backoff on transient 5xx/timeouts; immediate failover on quota/404."""
+        max_retries = min(2, int(self.settings.llm_max_retries))
         last_exc: Optional[Exception] = None
         for attempt in range(max_retries + 1):
             try:
-                kwargs: dict[str, Any] = {
-                    "model_name": model_name,
-                    "system_prompt": system_prompt,
-                    "user_prompt": user_prompt,
-                    "temperature": temperature,
-                    "json_mode": json_mode,
-                    "response_schema": response_schema,
-                }
-                if provider_override is not None:
-                    kwargs["provider_override"] = provider_override
-                return self._single_provider_call(**kwargs)
+                text, p_tok, c_tok, lat_ms = self._single_provider_call(
+                    provider=provider,
+                    model_name=model_name,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    temperature=temperature,
+                    json_mode=json_mode,
+                    max_output_tokens=max_output_tokens,
+                    timeout_seconds=timeout_seconds,
+                    reasoning_effort=reasoning_effort,
+                    response_schema=response_schema,
+                )
+                if not (text or "").strip():
+                    raise RuntimeError("Empty LLM response returned by provider.")
+                return text, p_tok, c_tok, lat_ms
             except Exception as exc:
                 last_exc = exc
                 err_s = self._sanitize_error(str(exc))
-                active_provider = provider_override or self.settings.llm_provider
                 if self._is_quota_exhausted(err_s):
-                    self._set_provider_cooldown(active_provider, 60.0)
+                    self._set_provider_cooldown(provider, 90.0)
+                    raise
+                if _is_model_unavailable_error(err_s):
+                    self._set_model_cooldown(provider, model_name, 300.0)
+                    raise
+                if "429" in err_s or "rate limit" in err_s.lower() or "resource_exhausted" in err_s.lower():
+                    self._set_model_cooldown(provider, model_name, 25.0)
+                    # Fail over immediately to equivalent backup provider instead of sleeping on 429
                     raise
                 if attempt < max_retries and _is_retryable_status(err_s):
-                    delay = min(8.0, (0.6 * (2**attempt)) + random.uniform(0.05, 0.25))
+                    delay = min(3.0, (0.5 * (2**attempt)) + random.uniform(0.05, 0.2))
                     time.sleep(delay)
                     continue
                 raise
         assert last_exc is not None
         raise last_exc
 
-    def _record_degradation(
+    def _log_routing_event(
         self,
         *,
         job_id: str,
         step_id: Optional[str],
         node_name: str,
-        requested_model: str,
-        fallback_model: str,
-        reason: str,
+        action_type: str,
+        status: str,
+        payload: dict[str, Any],
     ) -> None:
-        """Record strong->cheap degradation visibly in ActionLogger + confidence penalty queue."""
-        penalty = self.settings.llm_degraded_confidence_penalty
-        event = {
-            "requested_model": requested_model,
-            "fallback_model": fallback_model,
-            "confidence_penalty": penalty,
-            "reason": self._sanitize_error(reason)[:240],
-        }
-        with self._degradation_lock:
-            self._degradations.setdefault(job_id, []).append(event)
-
-        if self.action_logger is not None:
+        """Record sanitized routing/fallback/escalation/failure events to ActionLogger & structured logs."""
+        log.info("llm_event action=%s node=%s status=%s meta=%s", action_type, node_name, status, payload)
+        if self.action_logger is None:
+            return
+        try:
             sim_day = 1
             if self.store is not None:
                 job = self.store.get_job(job_id)
@@ -561,14 +712,50 @@ class LLMRouter(BaseLLMClient):
                 step_id=step_id,
                 simulated_day=sim_day,
                 actor=f"llm:{node_name}",
-                action_type="llm_fallback_degraded",
-                status="EXECUTED",
-                request={"requested_model": requested_model, "tier": "strong"},
-                response=event,
+                action_type=action_type,
+                status=status,
+                request={"node": node_name, "tier": payload.get("tier"), "role": payload.get("role")},
+                response=payload,
             )
+        except Exception:
+            pass
+
+    def _record_degradation(
+        self,
+        *,
+        job_id: str,
+        step_id: Optional[str],
+        node_name: str,
+        requested_model: str,
+        fallback_model: str,
+        reason: str,
+        tier: str = "high",
+        apply_confidence_penalty: bool = False,
+    ) -> None:
+        """Record provider fallback visibly; only penalize confidence when capability was actually reduced."""
+        penalty = self.settings.llm_degraded_confidence_penalty if apply_confidence_penalty else 0.0
+        event = {
+            "tier": tier,
+            "requested_model": requested_model,
+            "fallback_model": fallback_model,
+            "confidence_penalty": penalty,
+            "reason": self._sanitize_error(reason)[:240],
+        }
+        if apply_confidence_penalty:
+            with self._state_lock:
+                self._degradations.setdefault(job_id, []).append(event)
+
+        self._log_routing_event(
+            job_id=job_id,
+            step_id=step_id,
+            node_name=node_name,
+            action_type="llm_provider_fallback",
+            status="EXECUTED",
+            payload=event,
+        )
 
     def consume_degradation_penalty(self, job_id: str) -> tuple[float, list[str]]:
-        with self._degradation_lock:
+        with self._state_lock:
             events = self._degradations.pop(job_id, [])
         if not events:
             return 0.0, []
@@ -582,7 +769,8 @@ class LLMRouter(BaseLLMClient):
     def _invoke_with_cache_and_fallback(
         self,
         *,
-        tier: Tier,
+        tier: LLMTier,
+        role: str,
         job_id: str,
         step_id: Optional[str],
         node_name: str,
@@ -590,13 +778,21 @@ class LLMRouter(BaseLLMClient):
         user_prompt: str,
         temperature: float,
         json_mode: bool,
+        max_output_tokens: int,
+        timeout_seconds: float,
+        reasoning_effort: Optional[Literal["low", "medium", "high"]] = None,
         schema: Optional[Type[BaseModel]] = None,
-    ) -> tuple[str, str, int, int, int, bool, Optional[str]]:
-        """Execute cached/retried call with explicit strong->cheap fallback if strong is rate-limited/unavailable."""
-        primary_model = self.model_for_tier(tier)
+        skip_cache: bool = False,
+    ) -> tuple[str, str, str, int, int, int, bool, Optional[str]]:
+        """Execute cached, single-flight-deduplicated call with capability-equivalent provider fallback.
+
+        Returns (text, actual_provider, actual_model, prompt_tokens, completion_tokens, latency_ms, cache_hit, degraded_from_model).
+        """
+        candidates = self._build_candidates_for_tier(tier)
+        primary_provider, primary_model = candidates[0]
         schema_name = schema.__name__ if schema else ""
         cache_key = DiskResponseCache.build_key(
-            provider=self.settings.llm_provider,
+            provider=f"{tier}:{primary_provider}",
             model_name=primary_model,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
@@ -605,103 +801,116 @@ class LLMRouter(BaseLLMClient):
             json_mode=json_mode,
         )
 
-        # 1. Check deterministic on-disk response cache first (free & instant in dev/demo mode)
-        cached = self.cache.get(cache_key)
-        if cached is not None:
-            return (
-                cached["text"],
-                cached["actual_model"],
-                int(cached.get("prompt_tokens", 0)),
-                int(cached.get("completion_tokens", 0)),
-                1,  # 1ms local disk read
-                True,
-                None,
-            )
-
-        # 2. If primary provider is in 429 quota cooldown, fail over immediately without wasting retry sleeps
-        if self._is_provider_cooled_down(self.settings.llm_provider):
-            fallback_model_cd: Optional[str] = None
-            fallback_provider_cd: Optional[str] = None
-            if self.settings.llm_provider == "groq" and self.settings.google_api_key:
-                fallback_provider_cd = "google"
-                fallback_model_cd = self.settings.fallback_model or "gemini-3.5-flash-lite"
-            elif self.settings.llm_provider == "google" and self.settings.groq_api_key:
-                fallback_provider_cd = "groq"
-                fallback_model_cd = "openai/gpt-oss-120b"
-            if fallback_model_cd is not None:
-                text, p_tok, c_tok, lat_ms = self._call_with_backoff(
-                    model_name=fallback_model_cd,
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    temperature=temperature,
-                    json_mode=json_mode,
-                    response_schema=schema,
-                    provider_override=fallback_provider_cd,
+        # 1. Deterministic on-disk cache lookup
+        if not skip_cache:
+            cached = self.cache.get(cache_key)
+            if cached is not None:
+                actual_mod = str(cached.get("actual_model") or primary_model)
+                actual_prov = str(cached.get("actual_provider") or primary_provider)
+                return (
+                    cached["text"],
+                    actual_prov,
+                    actual_mod,
+                    int(cached.get("prompt_tokens", 0)),
+                    int(cached.get("completion_tokens", 0)),
+                    1,
+                    True,
+                    None,
                 )
-                self._record_degradation(
-                    job_id=job_id,
-                    step_id=step_id,
-                    node_name=node_name,
-                    requested_model=primary_model,
-                    fallback_model=fallback_model_cd,
-                    reason=f"Provider '{self.settings.llm_provider}' in 429 rate-limit cooldown",
-                )
-                return text, fallback_model_cd, p_tok, c_tok, lat_ms, False, primary_model
 
-        # 3. Primary model with exponential backoff on 5xx/timeouts (instant failover on 429)
+        # 2. Race-free single-flight deduplication for concurrent identical in-flight calls
+        is_leader = False
+        slot: Optional[dict[str, Any]] = None
+        if not skip_cache:
+            with self._inflight_lock:
+                existing_slot = self._inflight.get(cache_key)
+                if existing_slot is not None:
+                    slot = existing_slot
+                else:
+                    slot = {"event": threading.Event(), "result": None}
+                    self._inflight[cache_key] = slot
+                    is_leader = True
+            if not is_leader and slot is not None:
+                slot["event"].wait(timeout=max(10.0, timeout_seconds + 4.0))
+                shared = slot.get("result")
+                if shared is not None:
+                    s_text, s_prov, s_mod, s_pt, s_ct = shared
+                    return s_text, s_prov, s_mod, s_pt, s_ct, 1, True, None
+
+        # 3. Ordered capability-equivalent failover chain (Primary -> Equivalent Backup across Gemini <-> Groq)
+        last_exc: Optional[Exception] = None
+        first_err_str: Optional[str] = None
         try:
-            text, p_tok, c_tok, lat_ms = self._call_with_backoff(
-                model_name=primary_model,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                temperature=temperature,
-                json_mode=json_mode,
-                response_schema=schema,
-            )
-            self.cache.set(
-                cache_key,
-                text=text,
-                actual_model=primary_model,
-                prompt_tokens=p_tok,
-                completion_tokens=c_tok,
-            )
-            return text, primary_model, p_tok, c_tok, lat_ms, False, None
-        except Exception as exc:
-            err_s = self._sanitize_error(str(exc))
-            # 3. Same-provider alternate-tier failover OR cross-provider Groq <-> Gemini failover (NEVER silent!)
-            alt_model = self.settings.cheap_model if tier == "strong" else self.settings.strong_model
-            fallback_model: Optional[str] = None
-            fallback_provider: Optional[str] = None
-            if _is_retryable_status(err_s) and alt_model != primary_model:
-                fallback_model = alt_model
-            elif _is_retryable_status(err_s):
-                if self.settings.llm_provider == "groq" and self.settings.google_api_key:
-                    fallback_provider = "google"
-                    fallback_model = self.settings.fallback_model or "gemini-3.5-flash-lite"
-                elif self.settings.llm_provider == "google" and self.settings.groq_api_key:
-                    fallback_provider = "groq"
-                    fallback_model = "openai/gpt-oss-120b"
-
-            if fallback_model is not None:
-                text, p_tok, c_tok, lat_ms = self._call_with_backoff(
-                    model_name=fallback_model,
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    temperature=temperature,
-                    json_mode=json_mode,
-                    response_schema=schema,
-                    provider_override=fallback_provider,
-                )
-                self._record_degradation(
-                    job_id=job_id,
-                    step_id=step_id,
-                    node_name=node_name,
-                    requested_model=primary_model,
-                    fallback_model=fallback_model,
-                    reason=err_s,
-                )
-                return text, fallback_model, p_tok, c_tok, lat_ms, False, primary_model
-            raise
+            for idx, (cand_prov, cand_model) in enumerate(candidates):
+                try:
+                    text, p_tok, c_tok, lat_ms = self._call_with_backoff(
+                        provider=cand_prov,
+                        model_name=cand_model,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        temperature=temperature,
+                        json_mode=json_mode,
+                        max_output_tokens=max_output_tokens,
+                        timeout_seconds=timeout_seconds,
+                        reasoning_effort=reasoning_effort,
+                        response_schema=schema if cand_prov == "google" else None,
+                    )
+                    degraded_from: Optional[str] = None
+                    if idx > 0:
+                        degraded_from = f"{primary_provider}:{primary_model}"
+                        self._record_degradation(
+                            job_id=job_id,
+                            step_id=step_id,
+                            node_name=node_name,
+                            requested_model=degraded_from,
+                            fallback_model=f"{cand_prov}:{cand_model}",
+                            reason=first_err_str or "Primary route unavailable",
+                            tier=tier,
+                            apply_confidence_penalty=False,  # Equivalent capability backup on same tier
+                        )
+                    if not skip_cache:
+                        self.cache.set(
+                            cache_key,
+                            text=text,
+                            actual_provider=cand_prov,
+                            actual_model=cand_model,
+                            prompt_tokens=p_tok,
+                            completion_tokens=c_tok,
+                        )
+                    if is_leader and slot is not None:
+                        slot["result"] = (text, cand_prov, cand_model, p_tok, c_tok)
+                    return text, cand_prov, cand_model, p_tok, c_tok, lat_ms, False, degraded_from
+                except Exception as exc:
+                    last_exc = exc
+                    err_s = self._sanitize_error(str(exc))
+                    if first_err_str is None:
+                        first_err_str = err_s
+                    self._log_routing_event(
+                        job_id=job_id,
+                        step_id=step_id,
+                        node_name=node_name,
+                        action_type="llm_provider_error",
+                        status="FAILED",
+                        payload={
+                            "tier": tier,
+                            "role": role,
+                            "provider": cand_prov,
+                            "model": cand_model,
+                            "error": err_s[:240],
+                            "has_next_fallback": idx + 1 < len(candidates),
+                        },
+                    )
+                    # Try backup provider on retryable/unavailable/auth-or-network errors
+                    if idx + 1 < len(candidates):
+                        continue
+                    raise
+            assert last_exc is not None
+            raise last_exc
+        finally:
+            if is_leader and slot is not None:
+                with self._inflight_lock:
+                    self._inflight.pop(cache_key, None)
+                slot["event"].set()
 
     def _record_telemetry(
         self,
@@ -709,33 +918,80 @@ class LLMRouter(BaseLLMClient):
         job_id: str,
         step_id: Optional[str],
         node_name: str,
+        provider: str,
         model_name: str,
-        tier: Tier,
+        tier: LLMTier,
+        role: str,
         prompt_tokens: int,
         completion_tokens: int,
         latency_ms: int,
         cache_hit: bool = False,
         degraded_from_model: Optional[str] = None,
     ) -> None:
+        self.last_call_metadata = {
+            "provider": provider,
+            "model_name": model_name,
+            "tier": tier,
+            "role": role,
+            "node_name": node_name,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "latency_ms": latency_ms,
+            "cache_hit": cache_hit,
+            "fallback_used": bool(degraded_from_model),
+        }
+        log.debug(
+            "llm_usage tier=%s role=%s provider=%s model=%s in=%d out=%d ms=%d cache=%s fb=%s",
+            tier,
+            role,
+            provider,
+            model_name,
+            prompt_tokens,
+            completion_tokens,
+            latency_ms,
+            cache_hit,
+            bool(degraded_from_model),
+        )
         if self.store is None:
             return
         cost = 0.0 if cache_hit else estimate_cost_usd(model_name, prompt_tokens, completion_tokens)
-        self.store.record_llm_run(
-            LLMCallTelemetry(
-                job_id=job_id,
-                step_id=step_id,
-                node_name=node_name,
-                provider=self.settings.llm_provider,
-                model_name=model_name,
-                tier=tier,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                latency_ms=latency_ms,
-                cost_usd=cost,
-                cache_hit=cache_hit,
-                degraded_from_model=degraded_from_model,
+        try:
+            self.store.record_llm_run(
+                LLMCallTelemetry(
+                    job_id=job_id,
+                    step_id=step_id,
+                    node_name=node_name,
+                    provider=provider,
+                    model_name=model_name,
+                    tier=tier,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    latency_ms=latency_ms,
+                    cost_usd=cost,
+                    cache_hit=cache_hit,
+                    degraded_from_model=degraded_from_model,
+                )
             )
-        )
+        except Exception as exc:
+            log.debug("Telemetry write skipped: %s", self._sanitize_error(str(exc)))
+
+    def _resolve_params(
+        self,
+        *,
+        tier: Tier,
+        role: Optional[str],
+        temperature: Optional[float],
+        max_output_tokens: Optional[int],
+        timeout_seconds: Optional[float],
+        reasoning_effort: Optional[Literal["low", "medium", "high"]],
+    ) -> tuple[LLMTier, TaskProfile, float, int, float, Optional[Literal["low", "medium", "high"]]]:
+        norm_tier = normalize_tier(tier)
+        prof = get_task_profile(role, fallback_tier=norm_tier)
+        eff_temp = prof.temperature if temperature is None else float(temperature)
+        eff_max_tok = prof.max_output_tokens if max_output_tokens is None else int(max_output_tokens)
+        eff_timeout = prof.timeout_seconds if timeout_seconds is None else float(timeout_seconds)
+        eff_reason = prof.reasoning_effort if reasoning_effort is None else reasoning_effort
+        return norm_tier, prof, eff_temp, eff_max_tok, eff_timeout, eff_reason
 
     def call_structured(
         self,
@@ -747,40 +1003,63 @@ class LLMRouter(BaseLLMClient):
         job_id: str,
         node_name: str,
         step_id: Optional[str] = None,
-        temperature: float = 0.1,
+        temperature: Optional[float] = None,
+        role: Optional[str] = None,
+        max_output_tokens: Optional[int] = None,
+        timeout_seconds: Optional[float] = None,
+        reasoning_effort: Optional[Literal["low", "medium", "high"]] = None,
+        allow_escalation: bool = False,
     ) -> T:
-        schema_json = json.dumps(schema.model_json_schema(), indent=2)
+        norm_tier, prof, eff_temp, eff_max_tok, eff_timeout, eff_reason = self._resolve_params(
+            tier=tier,
+            role=role,
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            timeout_seconds=timeout_seconds,
+            reasoning_effort=reasoning_effort,
+        )
+        # Compact JSON schema (removes whitespace bloat vs indent=2)
+        schema_json = json.dumps(schema.model_json_schema(), separators=(",", ":"))
         strict_system = (
             f"{system_prompt}\n\n"
             "OUTPUT CONTRACT:\n"
-            "Return ONLY a single valid JSON object conforming strictly to this JSON Schema. "
-            "No markdown fences, no commentary, no invented facts.\n"
-            f"JSON_SCHEMA:\n{schema_json}"
+            "Return ONLY one valid JSON object matching JSON_SCHEMA. No markdown fences, no commentary, no invented facts.\n"
+            f"JSON_SCHEMA:{schema_json}"
         )
 
         last_err: Optional[Exception] = None
         last_candidate = ""
         current_prompt = user_prompt
+        active_tier: LLMTier = norm_tier
+        escalated_once = False
+
         for attempt in range(2):
-            raw_text, actual_model, p_tok, c_tok, lat_ms, cache_hit, degraded_from = (
+            raw_text, actual_prov, actual_model, p_tok, c_tok, lat_ms, cache_hit, degraded_from = (
                 self._invoke_with_cache_and_fallback(
-                    tier=tier,
+                    tier=active_tier,
+                    role=prof.role,
                     job_id=job_id,
                     step_id=step_id,
                     node_name=f"{node_name}{'' if attempt == 0 else '_repair'}",
                     system_prompt=strict_system,
                     user_prompt=current_prompt,
-                    temperature=temperature,
+                    temperature=eff_temp,
                     json_mode=True,
+                    max_output_tokens=eff_max_tok,
+                    timeout_seconds=eff_timeout,
+                    reasoning_effort=eff_reason,
                     schema=schema,
+                    skip_cache=(attempt > 0),
                 )
             )
             self._record_telemetry(
                 job_id=job_id,
                 step_id=step_id,
                 node_name=f"{node_name}{'' if attempt == 0 else '_repair'}",
+                provider=actual_prov,
                 model_name=actual_model,
-                tier=tier,
+                tier=active_tier,
+                role=prof.role,
                 prompt_tokens=p_tok,
                 completion_tokens=c_tok,
                 latency_ms=lat_ms,
@@ -792,11 +1071,31 @@ class LLMRouter(BaseLLMClient):
                 return schema.model_validate_json(last_candidate)
             except (ValidationError, ValueError) as exc:
                 last_err = exc
+                # Bounded 1-step adaptive escalation on structured output failure when allowed
+                if allow_escalation and not escalated_once:
+                    nxt = next_escalation_tier(active_tier)
+                    if nxt is not None:
+                        self._log_routing_event(
+                            job_id=job_id,
+                            step_id=step_id,
+                            node_name=node_name,
+                            action_type="llm_adaptive_escalation",
+                            status="EXECUTED",
+                            payload={
+                                "role": prof.role,
+                                "from_tier": active_tier,
+                                "to_tier": nxt,
+                                "reason": f"Structured validation failed for {schema.__name__}",
+                            },
+                        )
+                        active_tier = nxt
+                        escalated_once = True
+                        eff_max_tok = max(eff_max_tok, 1600 if nxt == "medium" else 2400)
                 current_prompt = (
                     f"{user_prompt}\n\n"
-                    f"PREVIOUS OUTPUT FAILED PYDANTIC VALIDATION:\n{exc}\n\n"
-                    f"PREVIOUS OUTPUT WAS:\n{last_candidate[:2500]}\n\n"
-                    "Return a corrected JSON object strictly matching JSON_SCHEMA."
+                    f"PREVIOUS OUTPUT FAILED VALIDATION:\n{str(exc)[:600]}\n"
+                    f"PREVIOUS OUTPUT:\n{last_candidate[:1500]}\n"
+                    "Return a corrected valid JSON object matching JSON_SCHEMA."
                 )
 
         raise StructuredOutputEscalationError(
@@ -814,26 +1113,44 @@ class LLMRouter(BaseLLMClient):
         job_id: str,
         node_name: str,
         step_id: Optional[str] = None,
-        temperature: float = 0.2,
+        temperature: Optional[float] = None,
+        role: Optional[str] = None,
+        max_output_tokens: Optional[int] = None,
+        timeout_seconds: Optional[float] = None,
+        reasoning_effort: Optional[Literal["low", "medium", "high"]] = None,
     ) -> str:
-        text, actual_model, p_tok, c_tok, lat_ms, cache_hit, degraded_from = (
+        norm_tier, prof, eff_temp, eff_max_tok, eff_timeout, eff_reason = self._resolve_params(
+            tier=tier,
+            role=role,
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            timeout_seconds=timeout_seconds,
+            reasoning_effort=reasoning_effort,
+        )
+        text, actual_prov, actual_model, p_tok, c_tok, lat_ms, cache_hit, degraded_from = (
             self._invoke_with_cache_and_fallback(
-                tier=tier,
+                tier=norm_tier,
+                role=prof.role,
                 job_id=job_id,
                 step_id=step_id,
                 node_name=node_name,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
-                temperature=temperature,
+                temperature=eff_temp,
                 json_mode=False,
+                max_output_tokens=eff_max_tok,
+                timeout_seconds=eff_timeout,
+                reasoning_effort=eff_reason,
             )
         )
         self._record_telemetry(
             job_id=job_id,
             step_id=step_id,
             node_name=node_name,
+            provider=actual_prov,
             model_name=actual_model,
-            tier=tier,
+            tier=norm_tier,
+            role=prof.role,
             prompt_tokens=p_tok,
             completion_tokens=c_tok,
             latency_ms=lat_ms,
@@ -857,10 +1174,15 @@ class LLMRouter(BaseLLMClient):
             return ""
         from google.genai import types
 
+        # Prefer lightweight multimodal Gemini model for OCR/transcription (gemini-3.5-flash-lite)
         model_name = (
-            self.settings.cheap_model
-            if self.settings.llm_provider == "google"
-            else (self.settings.fallback_model or "gemini-3.5-flash-lite")
+            self.settings.llm_low_fallback_model
+            if self.settings.llm_low_fallback_provider == "google"
+            else (
+                self.settings.llm_medium_primary_model
+                if self.settings.llm_medium_primary_provider == "google"
+                else self.settings.cheap_model
+            )
         )
         client = self._get_google_client()
         with self._semaphore:
@@ -871,7 +1193,7 @@ class LLMRouter(BaseLLMClient):
                     types.Part.from_bytes(data=media_bytes, mime_type=mime_type),
                     prompt,
                 ],
-                config=types.GenerateContentConfig(temperature=0.0),
+                config=types.GenerateContentConfig(temperature=0.0, max_output_tokens=2048),
             )
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
@@ -883,8 +1205,10 @@ class LLMRouter(BaseLLMClient):
             job_id=job_id,
             step_id=None,
             node_name=node_name,
+            provider="google",
             model_name=model_name,
-            tier="cheap",
+            tier="low",
+            role="entity_extraction",
             prompt_tokens=p_tok,
             completion_tokens=c_tok,
             latency_ms=elapsed_ms,
@@ -896,12 +1220,13 @@ class LLMRouter(BaseLLMClient):
         self,
         *,
         image_bytes: bytes,
-        document: str,
-        page_num: int,
+        document: str = "uploaded.pdf",
+        page_num: int = 1,
+        prompt: Optional[str] = None,
         job_id: str = "pdf-fallback",
     ) -> str:
         """Multimodal Gemini PDF/page OCR fallback used ONLY on pages where local pdfplumber fails."""
-        prompt = (
+        eff_prompt = prompt or (
             f"Extract ALL visible text, tables, ratings, model numbers, exclusions, and stamps verbatim "
             f"from page {page_num} of construction document '{document}'. "
             "Do NOT invent any illegible or missing values — write '[ILLEGIBLE]' if unreadable."
@@ -910,7 +1235,7 @@ class LLMRouter(BaseLLMClient):
             media_bytes=image_bytes,
             mime_type="image/png",
             filename=document,
-            prompt=prompt,
+            prompt=eff_prompt,
             job_id=job_id,
             node_name=f"pdf_multimodal_p{page_num}",
         )

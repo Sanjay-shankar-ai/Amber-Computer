@@ -93,8 +93,8 @@
   .tone-info { color: #12263F; background: #EFE7D8; border-color: #12263F; }
   .tone-neutral { color: #5B6675; background: #FBF8F2; border-color: #D4C6AE; }
 
-  .meta-grid { display: table; width: 100%; border-collapse: collapse; font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 7pt; }
-  .meta-cell { display: table-cell; padding: 5.5px 9px; border-right: 1px solid #E4DAC8; vertical-align: top; }
+  .meta-grid { display: table; width: 100%; table-layout: fixed; border-collapse: collapse; font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 7pt; }
+  .meta-cell { display: table-cell; padding: 5.5px 9px; border-right: 1px solid #E4DAC8; vertical-align: top; overflow-wrap: anywhere; word-break: break-word; }
   .meta-cell:last-child { border-right: none; }
   .meta-label { display: block; font-size: 6pt; color: #5B6675; text-transform: uppercase; letter-spacing: 0.06em; margin-bottom: 2px; }
   .meta-val { font-weight: 600; color: #12263F; }
@@ -158,31 +158,35 @@
   table.data-table th {
     background: #12263F; color: #FFFFFF; font-family: "DM Sans", system-ui, sans-serif;
     font-size: 6.7pt; font-weight: 600; text-align: left; padding: 4.5px 5.5px; border-right: 1px solid #1A3557;
+    overflow-wrap: break-word; word-break: break-word;
   }
   table.data-table th:last-child { border-right: none; }
-  table.data-table td { padding: 3.5px 5px; border-bottom: 1px solid #E4DAC8; border-right: 1px solid #EFE7D8; vertical-align: top; }
+  table.data-table td {
+    padding: 3.8px 5.5px; border-bottom: 1px solid #E4DAC8; border-right: 1px solid #EFE7D8;
+    vertical-align: top; overflow-wrap: anywhere; word-break: break-word;
+  }
   table.data-table td:last-child { border-right: none; }
   table.data-table tbody tr:nth-child(even) { background: #FBF8F2; }
   table.data-table tr.row-alert { background: #FBECE9 !important; }
   table.data-table tr.row-warn { background: #FDF5E6 !important; }
   table.data-table tr.row-total td { background: #EFE7D8 !important; font-weight: 700; color: #12263F; border-top: 1.5px solid #12263F; }
-  .num { text-align: right; font-family: "IBM Plex Mono", ui-monospace, monospace; white-space: nowrap; }
+  .num { text-align: right; font-family: "IBM Plex Mono", ui-monospace, monospace; white-space: nowrap; overflow-wrap: normal; word-break: normal; }
 
   .chip {
     display: inline-block; font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 6.1pt;
     font-weight: 600; text-transform: uppercase; padding: 1.5px 5px; border-radius: 3px; border: 1px solid transparent; white-space: nowrap;
   }
-  .src-ref { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 6pt; color: #5B6675; line-height: 1.25; }
+  .src-ref { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 6pt; color: #5B6675; line-height: 1.25; overflow-wrap: anywhere; word-break: break-word; }
 
   .chart-box { border: 1px solid #E4DAC8; background: #FFFFFF; padding: 7px 9px 5px 9px; margin: 7px 0 10px 0; break-inside: avoid; page-break-inside: avoid; }
   .chart-box img { width: 100%; height: auto; display: block; }
   .chart-caption { margin-top: 4px; font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 6.3pt; color: #5B6675; }
 
-  .delay-card { border: 1px solid #E4DAC8; border-left: 4px solid #C9A24B; background: #FFFFFF; padding: 7px 10px; margin-bottom: 6px; break-inside: avoid; }
+  .delay-card { border: 1px solid #E4DAC8; border-left: 4px solid #C9A24B; background: #FFFFFF; padding: 7px 10px; margin-bottom: 6px; break-inside: avoid; page-break-inside: avoid; }
   .delay-card.suspected { border-left-color: #C98A1B; background: #FDF5E6; }
   .delay-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 3px; }
 
-  .two-col { display: table; width: 100%; table-layout: fixed; border-spacing: 8px 0; margin: 0 -8px 9px -8px; }
+  .two-col { display: table; width: 100%; table-layout: fixed; border-spacing: 8px 0; margin: 0 -8px 9px -8px; break-inside: avoid; page-break-inside: avoid; }
   .col-half { display: table-cell; vertical-align: top; }
 
   .stat-strip { display: table; width: 100%; table-layout: fixed; border: 1px solid #E4DAC8; background: #FBF8F2; margin-bottom: 9px; break-inside: avoid; }

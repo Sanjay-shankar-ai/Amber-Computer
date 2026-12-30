@@ -176,14 +176,18 @@ def populate_report_narratives(
         sys_prompt = REPORT_NARRATIVE_SYSTEM_PROMPT
         user_prompt = render_report_narrative_user_prompt(_locked_facts_payload(report))
 
-        bundle = llm_client.call_structured(
-            schema=ExecutiveNarrativeBundle,
-            system_prompt=sys_prompt,
-            user_prompt=user_prompt,
-            tier="cheap",
-            job_id=report.meta.job_id,
-            node_name="executive_report_narrative",
-        )
+        narr_kwargs: dict[str, object] = {
+            "schema": ExecutiveNarrativeBundle,
+            "system_prompt": sys_prompt,
+            "user_prompt": user_prompt,
+            "tier": "medium",
+            "job_id": report.meta.job_id,
+            "node_name": "executive_report_narrative",
+        }
+        if hasattr(llm_client, "route_for_tier"):
+            narr_kwargs["role"] = "report_narrative"
+            narr_kwargs["allow_escalation"] = True
+        bundle = llm_client.call_structured(**narr_kwargs)  # type: ignore[arg-type]
         bad = _check_bundle(bundle, report)
         if bad:
             repair_prompt = (
@@ -191,14 +195,18 @@ def populate_report_narratives(
                 f"VALIDATION FAILURE: Your previous narrative included unverified or forbidden token(s): {bad}. "
                 f"Rewrite all 3 narrative fields using ONLY INR (₹) figures and DD-MM-YYYY dates present verbatim in the JSON above."
             )
-            bundle = llm_client.call_structured(
-                schema=ExecutiveNarrativeBundle,
-                system_prompt=sys_prompt,
-                user_prompt=repair_prompt,
-                tier="cheap",
-                job_id=report.meta.job_id,
-                node_name="executive_report_narrative_repair",
-            )
+            rep_kwargs: dict[str, object] = {
+                "schema": ExecutiveNarrativeBundle,
+                "system_prompt": sys_prompt,
+                "user_prompt": repair_prompt,
+                "tier": "medium",
+                "job_id": report.meta.job_id,
+                "node_name": "executive_report_narrative_repair",
+            }
+            if hasattr(llm_client, "route_for_tier"):
+                rep_kwargs["role"] = "report_narrative"
+                rep_kwargs["allow_escalation"] = True
+            bundle = llm_client.call_structured(**rep_kwargs)  # type: ignore[arg-type]
             bad_after = _check_bundle(bundle, report)
             if bad_after:
                 raise NumericConsistencyError(

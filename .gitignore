@@ -22,3 +22,21 @@ out/
 .env.*.local
 *.log
 *.tsbuildinfo
+# Excluded submission, media, and test artifacts
+demo-video/
+.remotion/
+devpost_screenshots/
+pitch-deck/
+pitch-deck-slay-hacks/
+submission/
+tests/
+Kaya-Doc/
+Kaya-Doc.zip
+data/_backup_checkpoint/
+data/reports/daily/
+*.pptx
+*.ppt
+*.mov
+*.avi
+*.mkv
+*.webm

@@ -17,6 +17,7 @@ from src.schemas.specialists import (
     ScheduleRiskReport,
     VendorEmailDraft,
 )
+from src.utils.formatting import format_inr
 
 SPECIALIST_SCHEMA_MAP = {
     "spec-compliance-checker": ComplianceReport,
@@ -130,6 +131,8 @@ def _detect_cross_specialist_disagreements(
     bid_reports = [e["output"] for e in all_entries if e["output"].get("specialist_id") == "bid-leveling-specialist"]
     sched_reports = [e["output"] for e in all_entries if e["output"].get("specialist_id") == "schedule-risk-scorer"]
     comp_reports = [e["output"] for e in all_entries if e["output"].get("specialist_id") == "spec-compliance-checker"]
+    risk_reports = [e["output"] for e in all_entries if e["output"].get("specialist_id") == "risk-assessment-agent"]
+    doc_reports = [e["output"] for e in all_entries if e["output"].get("specialist_id") == "document-intelligence-agent"]
 
     new_conflicts: list[DisagreementRecord] = []
 
@@ -141,6 +144,10 @@ def _detect_cross_specialist_disagreements(
         spec_b: str,
         claim_b: str,
         src_b: list[SourceCitation],
+        rationale: str = (
+            "Specialists returned conflicting conclusions backed by different verified sources "
+            "(source authority and operational trade-offs require disclosure and human confirmation before irreversible action)."
+        ),
     ) -> None:
         key = (entity_id.upper(), tuple(sorted([spec_a, spec_b])))
         if key in existing_keys:
@@ -157,21 +164,25 @@ def _detect_cross_specialist_disagreements(
             claim_b=claim_b,
             sources_b=src_b[:4],
             status="ESCALATED_TO_HUMAN",
-            resolution_rationale=(
-                "Specialists returned conflicting recommendations backed by different verified sources "
-                "(cannot be safely merged without a human CapEx vs. Schedule trade-off decision)."
-            ),
+            resolution_rationale=rationale,
         )
         deps.store.save_disagreement(rec)
         new_conflicts.append(rec)
 
-    # 1. Bid Leveler recommends vendor V, but Schedule Risk Scorer flags vendor V as CRITICAL milestone breach
+    # 1. Bid Leveler recommends vendor V, but Schedule Risk Scorer flags vendor V as CRITICAL/HIGH milestone breach
     for br in bid_reports:
         rec_vid = br.get("recommended_vendor_id")
         if not rec_vid:
             continue
         rec_bid = next((b for b in br.get("leveled_bids", []) if b.get("vendor_id") == rec_vid), None)
         bid_cits = [SourceCitation.model_validate(c) for c in (rec_bid.get("citations", []) if rec_bid else br.get("citations", []))]
+        leveled_inr = (rec_bid.get("leveled_price_inr") or rec_bid.get("base_price_inr")) if rec_bid else None
+        cap_inr = br.get("budget_limit_inr")
+        cost_phrase = (
+            f"leveled cost {format_inr(int(leveled_inr))} vs {format_inr(int(cap_inr))} package cap"
+            if (leveled_inr is not None and cap_inr is not None)
+            else "commercial ranking #1"
+        )
         for sr in sched_reports:
             for item in sr.get("ranked_risks", []):
                 if item.get("vendor_id") == rec_vid and item.get("breaches_target_milestone") and item.get("risk_level") in ("CRITICAL", "HIGH"):
@@ -180,9 +191,7 @@ def _detect_cross_specialist_disagreements(
                         entity_id=f"{br.get('package_id', 'PKG')}:{item.get('entity_id', rec_vid)}",
                         spec_a="bid-leveling-specialist",
                         claim_a=(
-                            f"Recommends award to {br.get('recommended_vendor_name')} ({rec_vid}): "
-                            f"leveled cost ${rec_bid.get('leveled_price_usd', 0):,.0f} is within "
-                            f"${br.get('budget_limit_usd', 0):,.0f} budget with 0 exclusions."
+                            f"Recommends award to {br.get('recommended_vendor_name')} ({rec_vid}): {cost_phrase}."
                             if rec_bid
                             else br.get("recommendation_rationale", "")
                         ),
@@ -204,14 +213,56 @@ def _detect_cross_specialist_disagreements(
                     _add_conflict(
                         entity_id=rec_bid_id,
                         spec_a="bid-leveling-specialist",
-                        claim_a=f"Ranks {br.get('recommended_vendor_name')} ({rec_bid_id}) #1 commercially.",
+                        claim_a=f"Ranks {br.get('recommended_vendor_name')} ({rec_bid_id}) #1 commercially ({cost_phrase}).",
                         src_a=bid_cits,
                         spec_b="spec-compliance-checker",
                         claim_b=f"Rates {rec_bid_id} as {cr.get('overall_status')}: {cr.get('confidence', {}).get('rationale', '')}",
                         src_b=comp_cits,
+                        rationale="Mandatory technical compliance outranks commercial price; a non-compliant or incomplete bid cannot be awarded without verified engineering resolution.",
                     )
 
-    # 3. Spec Compliance Checker rates entity COMPLIES, while Schedule Risk Scorer flags CRITICAL breach on same entity
+        # 3. Bid Leveler recommends award, while Risk Assessment or Document Intelligence flags blocking approval/price hike on same package/vendor
+        pkg_id_u = str(br.get("package_id") or "").upper()
+        for rr in risk_reports:
+            for rf in rr.get("findings") or []:
+                if not isinstance(rf, dict):
+                    continue
+                rf_cat = str(rf.get("category") or "").upper()
+                rf_blob = f"{rf.get('entity_id', '')} {rf.get('title', '')} {rf.get('root_cause', '')}".upper()
+                matches_target = (rec_vid.upper() in rf_blob) or (pkg_id_u and pkg_id_u in rf_blob)
+                if matches_target and rf_cat in ("APPROVAL_BLOCKER", "PRICE_HIKE", "COST_OVERRUN") and str(rf.get("severity") or "").upper() in ("CRITICAL", "HIGH"):
+                    rf_cits = [SourceCitation.model_validate(c) for c in (rf.get("citations") or []) if isinstance(c, dict)]
+                    _add_conflict(
+                        entity_id=f"{pkg_id_u or rec_vid}:{rf.get('entity_id', rf_cat)}",
+                        spec_a="bid-leveling-specialist",
+                        claim_a=f"Recommends {br.get('recommended_vendor_name')} ({rec_vid}) ({cost_phrase}).",
+                        src_a=bid_cits,
+                        spec_b="risk-assessment-agent",
+                        claim_b=f"Flags {rf.get('severity')} {rf_cat}: {rf.get('title')} — {rf.get('root_cause', '')[:180]}",
+                        src_b=rf_cits,
+                        rationale="Active risk/approval or price-escalation evidence conflicts with baseline commercial recommendation; verify current record status before award.",
+                    )
+        for dr in doc_reports:
+            for df in dr.get("findings") or []:
+                if not isinstance(df, dict):
+                    continue
+                df_blob = f"{df.get('entity_id', '')} {df.get('title', '')} {df.get('summary', '')}".upper()
+                if (rec_vid.upper() in df_blob or (pkg_id_u and pkg_id_u in df_blob)) and any(
+                    tok in df_blob for tok in ("MISSING", "UNAPPROVED", "OVERDUE", "REJECTED", "EXPIRED")
+                ):
+                    df_cits = [SourceCitation.model_validate(c) for c in (df.get("citations") or []) if isinstance(c, dict)]
+                    _add_conflict(
+                        entity_id=f"{pkg_id_u or rec_vid}:DOC-APPROVAL",
+                        spec_a="bid-leveling-specialist",
+                        claim_a=f"Commercial evaluation recommends {br.get('recommended_vendor_name')} ({rec_vid}).",
+                        src_a=bid_cits,
+                        spec_b="document-intelligence-agent",
+                        claim_b=f"Document audit flags missing/unapproved documentation: {df.get('title') or df.get('summary', '')[:180]}",
+                        src_b=df_cits,
+                        rationale="Engineering/submittal approval readiness must be verified before treating a commercial evaluation as ready for execution.",
+                    )
+
+    # 4. Spec Compliance Checker rates entity COMPLIES, while Schedule Risk Scorer flags CRITICAL breach on same entity
     for cr in comp_reports:
         eid = str(cr.get("entity_id", "")).upper()
         if cr.get("overall_status") != "COMPLIES":
@@ -431,6 +482,24 @@ def _verify_single_step_payload(
                 "confidence": conf_score,
                 "citations": [c.model_dump() for c in good_cits[:8]],
             },
+            "state_digest": deps.store.build_state_digest(job_id),
+        }
+
+    # Bounded 1-pass additional investigation if synthesis completed with uncovered required domains
+    if (
+        is_synthesis_step
+        and missing_objs_state
+        and plan_ver < 2
+        and not state.get("replan_reason")
+    ):
+        return {
+            "last_verification": vrec.model_dump(),
+            "needs_replan": True,
+            "replan_reason": (
+                f"Bounded completeness pass: retrieve verified evidence for uncovered objective domain(s): "
+                f"{', '.join(missing_objs_state)}"
+            ),
+            "active_route": "planner",
             "state_digest": deps.store.build_state_digest(job_id),
         }
 

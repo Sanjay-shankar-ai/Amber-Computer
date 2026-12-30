@@ -91,6 +91,73 @@ def send_vendor_email(
 
     settings = get_settings()
     use_smtp = settings.enable_real_email_send if enable_real_send is None else bool(enable_real_send)
+    # Enforce multi-tenant Gmail/SMTP isolation, RBAC permission, and Demo Evaluator sandbox
+    from src.auth.security import get_current_principal
+    from src.auth.tenant import get_current_tenant_context
+    from src.storage.security_audit import record_security_audit
+    from src.storage.tenant_store import TenantStore
+
+    active_principal = get_current_principal()
+    tenant_ctx = get_current_tenant_context()
+    requested_real_smtp = bool(use_smtp)
+    blocked_reason: Optional[str] = None
+
+    if tenant_ctx is not None and tenant_ctx.is_demo_workspace:
+        # Demo Evaluator workspaces NEVER dispatch real external emails
+        if use_smtp:
+            blocked_reason = "Demo Evaluator workspaces are restricted to the simulated outbox."
+        use_smtp = False
+    elif active_principal is not None and not active_principal.can_execute_external_actions:
+        if use_smtp:
+            blocked_reason = "Caller does not have external communication permission."
+        use_smtp = False
+    elif tenant_ctx is not None:
+        if not tenant_ctx.has_permission("external_email:send"):
+            if use_smtp:
+                blocked_reason = "Role lacks 'external_email:send' permission."
+            use_smtp = False
+        elif use_smtp:
+            # Non-demo workspaces require an explicit workspace-scoped Gmail connection (never reuse another org's mailbox)
+            try:
+                from src.storage.pg_workspace import get_workspace_pg_adapter
+
+                pg_adp = get_workspace_pg_adapter(data_dir)
+                if pg_adp is not None:
+                    class _MiniStore:
+                        def _connect(self_inner):
+                            return pg_adp.connect()
+
+                    g_status = TenantStore(_MiniStore()).get_workspace_gmail_status(  # type: ignore[arg-type]
+                        organization_id=tenant_ctx.organization_id,
+                        workspace_id=tenant_ctx.workspace_id,
+                    )
+                    if not g_status.get("external_dispatch_allowed"):
+                        blocked_reason = "No authorized Gmail mailbox is connected for this workspace."
+                        use_smtp = False
+            except Exception:
+                blocked_reason = "Workspace Gmail authorization could not be verified; fell back to simulated outbox."
+                use_smtp = False
+
+    if active_principal is not None or tenant_ctx is not None:
+        record_security_audit(
+            None,
+            action="external_email.attempt",
+            outcome="BLOCKED" if (requested_real_smtp and not use_smtp) else "SUCCESS",
+            actor_user_id=(tenant_ctx.authenticated_user_id if tenant_ctx else active_principal.user_id),  # type: ignore[union-attr]
+            actor_email=(active_principal.email if active_principal else None),
+            actor_roles=(tenant_ctx.verified_roles if tenant_ctx else (active_principal.roles if active_principal else ())),
+            organization_id=(tenant_ctx.organization_id if tenant_ctx else None),
+            workspace_id=(tenant_ctx.workspace_id if tenant_ctx else None),
+            project_id=(tenant_ctx.project_id if tenant_ctx else None),
+            resource_type="vendor_email",
+            resource_id=vendor_id,
+            reason=blocked_reason,
+            metadata={
+                "related_entity": related_entity,
+                "requested_real_smtp": requested_real_smtp,
+                "effective_delivery_mode": "smtp" if (use_smtp and settings.smtp_host) else "simulated_outbox",
+            },
+        )
     delivery_mode = "simulated_outbox"
 
     if use_smtp and settings.smtp_host:

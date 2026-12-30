@@ -279,9 +279,8 @@ class EcosystemStore:
         self.ensure_seeded()
         sku_id = str(payload.get("sku_id") or f"SKU-V-{uuid.uuid4().hex[:6].upper()}")
         now = utc_now_iso()
-        conn = self.store._connect()
-        try:
-            existing = conn.execute("SELECT * FROM eco_vendor_catalog WHERE sku_id = ?", (sku_id,)).fetchone()
+        with self.store.transaction() as tx:
+            existing = tx.execute("SELECT * FROM eco_vendor_catalog WHERE sku_id = ?", (sku_id,)).fetchone()
             if existing:
                 cur = self._decode_json_cols(dict(existing))
                 merged = {**cur, **payload, "sku_id": sku_id, "updated_at": now}
@@ -289,64 +288,60 @@ class EcosystemStore:
                 certs = merged.get("certifications") if isinstance(merged.get("certifications"), list) else cur.get("certifications", [])
                 stds = merged.get("quality_standards") if isinstance(merged.get("quality_standards"), list) else cur.get("quality_standards", [])
                 discs = merged.get("discount_tiers") if isinstance(merged.get("discount_tiers"), list) else cur.get("discount_tiers", [])
-                with self.store.transaction() as tx:
-                    tx.execute(
-                        """UPDATE eco_vendor_catalog SET
-                            product_name = ?, specifications_json = ?, material_grade = ?, dimensions = ?,
-                            certifications_json = ?, quality_standards_json = ?, available_stock = ?, reserved_stock = ?,
-                            moq = ?, max_supply_capacity = ?, unit_price_inr = ?, discount_tiers_json = ?,
-                            tax_rate_pct = ?, transportation_charge_inr = ?, installation_charge_inr = ?,
-                            lead_time_days = ?, expedited_available = ?, expedited_lead_time_days = ?,
-                            expedited_surcharge_inr = ?, estimated_delivery_date = ?, warranty_months = ?,
-                            payment_terms = ?, quotation_valid_until = ?, partial_delivery_allowed = ?,
-                            delivery_confidence = ?, updated_at = ?
-                        WHERE sku_id = ?""",
-                        (
-                            merged["product_name"], json.dumps(specs), merged.get("material_grade", ""), merged.get("dimensions", ""),
-                            json.dumps(certs), json.dumps(stds), int(merged["available_stock"]), int(merged.get("reserved_stock", 0)),
-                            int(merged.get("moq", 1)), int(merged.get("max_supply_capacity", 100)), int(merged["unit_price_inr"]),
-                            json.dumps(discs), float(merged.get("tax_rate_pct", 18.0)), int(merged.get("transportation_charge_inr", 0)),
-                            int(merged.get("installation_charge_inr", 0)), int(merged.get("lead_time_days", 14)),
-                            int(bool(merged.get("expedited_available", 0))), merged.get("expedited_lead_time_days"),
-                            int(merged.get("expedited_surcharge_inr", 0)), merged["estimated_delivery_date"],
-                            int(merged.get("warranty_months", 12)), merged.get("payment_terms", "Net 30"),
-                            merged["quotation_valid_until"], int(bool(merged.get("partial_delivery_allowed", 1))),
-                            merged.get("delivery_confidence", "CONFIRMED_COMMITMENT"), now, sku_id,
-                        ),
-                    )
+                tx.execute(
+                    """UPDATE eco_vendor_catalog SET
+                        product_name = ?, specifications_json = ?, material_grade = ?, dimensions = ?,
+                        certifications_json = ?, quality_standards_json = ?, available_stock = ?, reserved_stock = ?,
+                        moq = ?, max_supply_capacity = ?, unit_price_inr = ?, discount_tiers_json = ?,
+                        tax_rate_pct = ?, transportation_charge_inr = ?, installation_charge_inr = ?,
+                        lead_time_days = ?, expedited_available = ?, expedited_lead_time_days = ?,
+                        expedited_surcharge_inr = ?, estimated_delivery_date = ?, warranty_months = ?,
+                        payment_terms = ?, quotation_valid_until = ?, partial_delivery_allowed = ?,
+                        delivery_confidence = ?, updated_at = ?
+                    WHERE sku_id = ?""",
+                    (
+                        merged["product_name"], json.dumps(specs), merged.get("material_grade", ""), merged.get("dimensions", ""),
+                        json.dumps(certs), json.dumps(stds), int(merged["available_stock"]), int(merged.get("reserved_stock", 0)),
+                        int(merged.get("moq", 1)), int(merged.get("max_supply_capacity", 100)), int(merged["unit_price_inr"]),
+                        json.dumps(discs), float(merged.get("tax_rate_pct", 18.0)), int(merged.get("transportation_charge_inr", 0)),
+                        int(merged.get("installation_charge_inr", 0)), int(merged.get("lead_time_days", 14)),
+                        int(bool(merged.get("expedited_available", 0))), merged.get("expedited_lead_time_days"),
+                        int(merged.get("expedited_surcharge_inr", 0)), merged["estimated_delivery_date"],
+                        int(merged.get("warranty_months", 12)), merged.get("payment_terms", "Net 30"),
+                        merged["quotation_valid_until"], int(bool(merged.get("partial_delivery_allowed", 1))),
+                        merged.get("delivery_confidence", "CONFIRMED_COMMITMENT"), now, sku_id,
+                    ),
+                )
             else:
-                with self.store.transaction() as tx:
-                    tx.execute(
-                        """INSERT INTO eco_vendor_catalog (
-                            sku_id, vendor_id, material_id, vendor_sku, product_name, category, manufacturer, model_number,
-                            specifications_json, material_grade, dimensions, certifications_json, quality_standards_json,
-                            available_stock, reserved_stock, moq, max_supply_capacity, unit_price_inr, discount_tiers_json,
-                            tax_rate_pct, transportation_charge_inr, installation_charge_inr, lead_time_days,
-                            expedited_available, expedited_lead_time_days, expedited_surcharge_inr, estimated_delivery_date,
-                            warranty_months, return_policy, payment_terms, quotation_valid_until, partial_delivery_allowed,
-                            delivery_confidence, updated_at, synthetic_tag
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNTHETIC_DEMO')""",
-                        (
-                            sku_id, payload["vendor_id"], payload["material_id"], payload.get("vendor_sku", sku_id),
-                            payload["product_name"], payload["category"], payload.get("manufacturer", payload["vendor_id"]),
-                            payload.get("model_number", sku_id), json.dumps(payload.get("specifications") or {}),
-                            payload.get("material_grade", ""), payload.get("dimensions", ""),
-                            json.dumps(payload.get("certifications") or []), json.dumps(payload.get("quality_standards") or []),
-                            int(payload.get("available_stock", 0)), int(payload.get("reserved_stock", 0)),
-                            int(payload.get("moq", 1)), int(payload.get("max_supply_capacity", 100)),
-                            int(payload["unit_price_inr"]), json.dumps(payload.get("discount_tiers") or []),
-                            float(payload.get("tax_rate_pct", 18.0)), int(payload.get("transportation_charge_inr", 0)),
-                            int(payload.get("installation_charge_inr", 0)), int(payload.get("lead_time_days", 14)),
-                            int(bool(payload.get("expedited_available", 0))), payload.get("expedited_lead_time_days"),
-                            int(payload.get("expedited_surcharge_inr", 0)), payload.get("estimated_delivery_date", "2026-09-01"),
-                            int(payload.get("warranty_months", 12)), payload.get("return_policy", "Standard 15-day return"),
-                            payload.get("payment_terms", "Net 30"), payload.get("quotation_valid_until", "2026-12-31"),
-                            int(bool(payload.get("partial_delivery_allowed", 1))),
-                            payload.get("delivery_confidence", "CONFIRMED_COMMITMENT"), now,
-                        ),
-                    )
-        finally:
-            conn.close()
+                tx.execute(
+                    """INSERT INTO eco_vendor_catalog (
+                        sku_id, vendor_id, material_id, vendor_sku, product_name, category, manufacturer, model_number,
+                        specifications_json, material_grade, dimensions, certifications_json, quality_standards_json,
+                        available_stock, reserved_stock, moq, max_supply_capacity, unit_price_inr, discount_tiers_json,
+                        tax_rate_pct, transportation_charge_inr, installation_charge_inr, lead_time_days,
+                        expedited_available, expedited_lead_time_days, expedited_surcharge_inr, estimated_delivery_date,
+                        warranty_months, return_policy, payment_terms, quotation_valid_until, partial_delivery_allowed,
+                        delivery_confidence, updated_at, synthetic_tag
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNTHETIC_DEMO')""",
+                    (
+                        sku_id, payload["vendor_id"], payload["material_id"], payload.get("vendor_sku", sku_id),
+                        payload["product_name"], payload["category"], payload.get("manufacturer", payload["vendor_id"]),
+                        payload.get("model_number", sku_id), json.dumps(payload.get("specifications") or {}),
+                        payload.get("material_grade", ""), payload.get("dimensions", ""),
+                        json.dumps(payload.get("certifications") or []), json.dumps(payload.get("quality_standards") or []),
+                        int(payload.get("available_stock", 0)), int(payload.get("reserved_stock", 0)),
+                        int(payload.get("moq", 1)), int(payload.get("max_supply_capacity", 100)),
+                        int(payload["unit_price_inr"]), json.dumps(payload.get("discount_tiers") or []),
+                        float(payload.get("tax_rate_pct", 18.0)), int(payload.get("transportation_charge_inr", 0)),
+                        int(payload.get("installation_charge_inr", 0)), int(payload.get("lead_time_days", 14)),
+                        int(bool(payload.get("expedited_available", 0))), payload.get("expedited_lead_time_days"),
+                        int(payload.get("expedited_surcharge_inr", 0)), payload.get("estimated_delivery_date", "2026-09-01"),
+                        int(payload.get("warranty_months", 12)), payload.get("return_policy", "Standard 15-day return"),
+                        payload.get("payment_terms", "Net 30"), payload.get("quotation_valid_until", "2026-12-31"),
+                        int(bool(payload.get("partial_delivery_allowed", 1))),
+                        payload.get("delivery_confidence", "CONFIRMED_COMMITMENT"), now,
+                    ),
+                )
         res = self.list_catalog(vendor_id=payload.get("vendor_id"))
         return next((r for r in res if r["sku_id"] == sku_id), {"sku_id": sku_id})
 

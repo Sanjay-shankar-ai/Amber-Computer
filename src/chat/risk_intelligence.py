@@ -49,22 +49,25 @@ def _evaluate_mitigation_for_cluster(
     options: list[dict[str, Any]] = []
 
     if cat == "COST_OVERRUN":
+        exp_val = int(cluster.get("financial_exposure_inr") or 0)
+        exp_txt = format_inr(exp_val) if exp_val > 0 else "verified package overrun exposure"
+        pkgs_txt = ", ".join(p for p in (cluster.get("correlated_records") or []) if str(p).startswith("PKG-")) or "unbought packages"
         options.append({
-            "strategy": "CapEx Containment & Package Rebalance",
+            "strategy": "CapEx Containment & Package Ceiling Control",
             "feasible": True,
-            "summary": "Lock unbought package RFQs (PKG-DIST ₹11.52 Cr est., PKG-SEISMIC ₹2.22 Cr est.) strictly within remaining package allocations before release.",
-            "cost_impact": "₹0 overrun target (preserves projected -₹1.97 Cr net baseline variance)",
+            "summary": f"Hold open RFQs and unbought awards ({pkgs_txt}) strictly within approved package allocations before PO release; do not treat uncommitted budget reserved for remaining scope as free savings.",
+            "cost_impact": "Budget-neutral containment (estimated benefit; requires procurement sign-off)",
         })
         options.append({
-            "strategy": "Schedule Acceleration vs Indirect Delay Exposure",
+            "strategy": "Commercial Negotiation vs. Baseline Delay Exposure",
             "feasible": True,
-            "summary": "Mitigate +44d critical-path delay exposure (₹68.20 L modeled LDs/site conditions at ₹1.55 L/day) rather than defaulting to high-CapEx alternate switches (+₹56.50 L).",
-            "cost_impact": "Avoids up to ₹68.20 L indirect time-overrun exposure",
+            "summary": f"Compare supplier negotiation/expediting against baseline exposure ({exp_txt}); baseline delay costs remain in the forecast until recovery commitments are confirmed.",
+            "cost_impact": f"Targets reduction of baseline exposure ({exp_txt} modeled; not guaranteed savings)",
         })
         return (
             options,
-            "Enforce package-level CapEx ceilings on unbought awards while recovering critical-path schedule float through partial/submittal acceleration.",
-            "Obtain Project Finance & Procurement Lead sign-off before releasing unbought POs above package budgets.",
+            str(cluster.get("mitigation") or "Enforce package-level CapEx ceilings on unbought awards while evaluating budget-neutral schedule recovery before committing to higher-CapEx switching."),
+            "Obtain Project Finance & Procurement Lead sign-off before releasing POs exceeding package ceilings.",
         )
 
     if cat == "APPROVAL_BLOCKER":
@@ -114,10 +117,13 @@ def _evaluate_mitigation_for_cluster(
             })
     if not options:
         options.append({
-            "strategy": "Submittal & Dispatch Escalation + Partial Shipment",
+            "strategy": "Submittal Acceleration, Partial Delivery & Resequencing",
             "feasible": True,
-            "summary": f"Escalate {', '.join(subs or [eid])} sign-off and request staged partial delivery / parallel field sequencing.",
-            "cost_impact": "Budget-neutral unless formal expedite quote approved",
+            "summary": (
+                f"Escalate {', '.join(subs or [eid])} sign-off and evaluate staged partial delivery or parallel field resequencing. "
+                "Note: recovering material delivery days does not automatically produce an equal project finish improvement without verifying downstream critical-path dependencies."
+            ),
+            "cost_impact": "Budget-neutral unless formal expedite quotation is approved (estimated recovery only)",
         })
 
     best_rec = str(options[0].get("summary") or cluster.get("mitigation") or "Escalate supplier recovery schedule.")

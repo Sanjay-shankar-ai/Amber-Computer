@@ -7,10 +7,12 @@ from pathlib import Path
 from typing import Any
 
 from src.api.starlette_router import APIRouter, HTTPException, Query
-
+from src.auth.tenant import get_current_tenant_context, is_demo_project_alpha_context
 from src.config import Settings
 from src.storage.pg_workspace import ws_read_json
+from src.storage.security_audit import record_security_audit
 from src.tools.workspace import read_inbox, read_pdf, read_schedule, read_submittal_log
+from src.utils.errors import AuthorizationError
 from src.utils.formatting import format_indian_date, format_inr
 
 
@@ -22,6 +24,68 @@ def inspect_source_document(
 ) -> dict[str, Any]:
     """Serve verified workspace PDF page, CSV row, schedule activity, email JSON, or memorized upload."""
     norm = doc.replace("\\", "/").lstrip("/")
+    ctx = get_current_tenant_context()
+    is_demo_alpha = is_demo_project_alpha_context(ctx)
+
+    if norm.startswith("uploads/"):
+        doc_id = Path(norm).name
+        udoc = runtime.orchestrator.store.get_uploaded_document(doc_id)
+        if not udoc:
+            raise FileNotFoundError(f"Uploaded document {doc_id} not found")
+        if ctx is not None:
+            doc_session = str(udoc.get("session_id") or "")
+            if doc_session != ctx.session_namespace and not (is_demo_alpha and doc_session == "CHAT-ALPHA-MAIN"):
+                record_security_audit(
+                    runtime.orchestrator.store,
+                    action="authz.denied",
+                    outcome="DENIED",
+                    actor_user_id=ctx.authenticated_user_id,
+                    actor_roles=ctx.verified_roles,
+                    organization_id=ctx.organization_id,
+                    workspace_id=ctx.workspace_id,
+                    project_id=ctx.project_id,
+                    resource_type="uploaded_document",
+                    resource_id=doc_id,
+                    reason="Cross-tenant document access blocked.",
+                )
+                raise AuthorizationError(
+                    "Access denied: this uploaded document belongs to another workspace or session.",
+                    error_code="cross_tenant_access_denied",
+                )
+        lines = [ln for ln in (udoc.get("raw_text") or "").splitlines() if ln.strip()]
+        return {
+            "document": norm,
+            "title": f"MEMORIZED DOCUMENT — {udoc['filename']}",
+            "source_type": "pdf",
+            "locator": locator or f"doc={udoc['filename']}",
+            "page": 1,
+            "total_pages": udoc.get("page_count", 1),
+            "pdf_lines": [
+                {"lineNo": i + 1, "text": ln, "highlight": True} for i, ln in enumerate(lines[:140])
+            ],
+            "cited_by": ["Uploaded Document & Vendor Contact Memory"],
+        }
+
+    # Prevent non-demo organizations from reading Project Alpha demonstration dataset files via /api/sources
+    if not is_demo_alpha:
+        if ctx is not None:
+            record_security_audit(
+                runtime.orchestrator.store,
+                action="authz.denied",
+                outcome="DENIED",
+                actor_user_id=ctx.authenticated_user_id,
+                actor_roles=ctx.verified_roles,
+                organization_id=ctx.organization_id,
+                workspace_id=ctx.workspace_id,
+                project_id=ctx.project_id,
+                resource_type="source_document",
+                resource_id=norm,
+                reason="Blocked access to Project Alpha demonstration document from non-demo organization.",
+            )
+        raise AuthorizationError(
+            "Access denied: requested source document is not part of your organization's workspace.",
+            error_code="cross_tenant_access_denied",
+        )
     if norm.endswith(".pdf"):
         m = re.search(r"page\s*=\s*(\d+)", locator, re.IGNORECASE)
         pnum = int(m.group(1)) if m else 1

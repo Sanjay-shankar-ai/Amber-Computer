@@ -6,6 +6,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from src.llm.routing import compact_payload_for_prompt
 from src.orchestrator.state import AgentState, OrchestratorDeps
 from src.schemas.common import ConfidenceAssessment
 from src.schemas.governance import VerificationRecord
@@ -138,29 +139,38 @@ def make_reporter_node(deps: OrchestratorDeps):
             last_out = prior_synth[-1].get("output") or {}
             full_sum = last_out.get("summary") if isinstance(last_out, dict) else None
             exec_summary = str(full_sum or prior_synth[-1]["output_summary"])
-            next_actions = (
-                [f"Approve {len(pending_handoffs)} pending human action(s) when ready."]
-                if pending_handoffs
-                else [f"Verified across {len(verifications)} step(s) and {len(citations)} citation(s)."]
+            synth_actions = (
+                [str(a) for a in (last_out.get("recommended_actions") or []) if str(a).strip()]
+                if isinstance(last_out, dict)
+                else []
             )
+            next_actions = (
+                synth_actions
+                + ([f"Review {len(pending_handoffs)} pending human approval(s) before external execution."] if pending_handoffs else [])
+            ) or [f"Verified across {len(verifications)} step(s) and {len(citations)} citation(s)."]
         else:
             try:
-                brief = deps.llm.call_structured(
-                    schema=ExecutiveBriefOutput,
-                    system_prompt=(
+                brief_tier = "high" if (disagreements or len(structured_findings) >= 3) else "medium"
+                brief_kwargs: dict[str, Any] = {
+                    "schema": ExecutiveBriefOutput,
+                    "system_prompt": (
                         "Write a crisp, actionable next-day morning brief for a construction Project Manager. "
-                        "Use ONLY verified facts from the provided SQLite Job State Digest and Findings. "
+                        "Use ONLY verified facts from the provided Job State Digest and Findings. "
                         "NEVER invent vendors, prices, dates, or model numbers. Call out any missing data or human decisions required."
                     ),
-                    user_prompt=(
+                    "user_prompt": (
                         f"JOB DIGEST:\n{digest}\n\n"
-                        f"STRUCTURED FINDINGS (truncated):\n{json.dumps(structured_findings, default=str)[:6500]}\n\n"
+                        f"STRUCTURED FINDINGS:\n{compact_payload_for_prompt(structured_findings, max_chars=5200)}\n\n"
                         f"MISSING DATA FLAGS: {missing_flags}"
                     ),
-                    tier="cheap",
-                    job_id=job_id,
-                    node_name="reporter",
-                )
+                    "tier": brief_tier,
+                    "job_id": job_id,
+                    "node_name": "reporter",
+                }
+                if hasattr(deps.llm, "route_for_tier"):
+                    brief_kwargs["role"] = "conflict_resolution" if disagreements else "executive_brief"
+                    brief_kwargs["allow_escalation"] = True
+                brief = deps.llm.call_structured(**brief_kwargs)
                 exec_summary = brief.executive_summary
                 next_actions = brief.recommended_next_day_actions
             except Exception:
@@ -178,6 +188,22 @@ def make_reporter_node(deps: OrchestratorDeps):
             "WAITING_HUMAN"
             if pending_handoffs
             else ("PARTIAL_HANDOFF" if any(s["status"] == "FAILED" for s in latest_steps) else "COMPLETED")
+        )
+
+        unresolved_cnt = sum(1 for d in disagreements if d.status == "ESCALATED_TO_HUMAN")
+        fact_quality = (
+            "High (verified against ground-truth project records)"
+            if citations and not any(not v.sources_verified for v in verifications)
+            else "Qualified (limited or partial source citations)"
+        )
+        forecast_quality = (
+            "Constrained by unresolved specialist contradictions"
+            if unresolved_cnt > 0
+            else (
+                "Qualified due to missing or unconfirmed forward data"
+                if missing_flags
+                else "Supported by reconciled baseline records"
+            )
         )
 
         report = JobReport(
@@ -202,11 +228,12 @@ def make_reporter_node(deps: OrchestratorDeps):
             overall_confidence=ConfidenceAssessment(
                 score=overall_score,
                 rationale=(
-                    f"Computed from {len(verifications)} verified steps, {len(citations)} ground-truth-checked citations, "
-                    f"and {len(disagreements)} cross-specialist conflict check(s)."
+                    f"Retrieved facts: {fact_quality} ({len(citations)} ground-truth citations across {len(verifications)} steps). "
+                    f"Forecasts & recommendations: {forecast_quality}"
+                    + (f" ({unresolved_cnt} unresolved conflict(s))." if unresolved_cnt else ".")
                 ),
                 missing_data=missing_flags,
-                requires_human_handoff=bool(pending_handoffs) or overall_score < float(job["confidence_threshold"]),
+                requires_human_handoff=bool(pending_handoffs) or unresolved_cnt > 0 or overall_score < float(job["confidence_threshold"]),
             ),
             telemetry=telemetry,
         )

@@ -1049,6 +1049,39 @@ export const ChatTurnView = React.memo(function ChatTurnView({
           ))}
         </div>
       )}
+
+      {/* Context-Aware Follow-Up Suggestions (clicking submits through existing chat workflow) */}
+      {onFollowUp && (() => {
+        const chips =
+          Array.isArray(res.follow_up_suggestions) && res.follow_up_suggestions.length > 0
+            ? res.follow_up_suggestions
+            : Array.isArray(sc?.follow_up_chips) && sc.follow_up_chips.length > 0
+            ? sc.follow_up_chips
+            : [];
+        if (chips.length === 0 || res.needs_clarification) return null;
+        return (
+          <div
+            data-testid="follow-up-suggestions"
+            className="pt-1 space-y-1.5"
+          >
+            <p className="text-[10.5px] font-semibold uppercase tracking-wider text-ink-muted">
+              Suggested next questions
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {chips.slice(0, 5).map((chip, idx) => (
+                <button
+                  key={`${chip}-${idx}`}
+                  type="button"
+                  onClick={() => onFollowUp(chip)}
+                  className="inline-flex items-center gap-1 rounded-full border border-sand bg-white px-3 py-1 text-left text-[11.5px] font-medium text-navy shadow-soft transition-colors hover:border-gold hover:bg-paper cursor-pointer"
+                >
+                  <span>{chip}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
     </motion.div>
   );
 });

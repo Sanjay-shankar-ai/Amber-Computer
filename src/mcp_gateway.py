@@ -17,6 +17,8 @@ from typing import Annotated, Literal, Optional
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
+from src.auth.security import get_current_principal
+from src.auth.tenant import get_current_tenant_context, is_demo_project_alpha_context
 from src.config import get_settings
 from src.orchestrator.runner import AmberOrchestrator
 from src.schemas.governance import HumanDecision
@@ -49,6 +51,38 @@ def bind_runtime(runtime: Any) -> None:
     global _orchestrator, _simulator
     _orchestrator = runtime.orchestrator
     _simulator = runtime.simulator
+
+
+def _effective_mcp_user_id(requested_user_id: str = "guest") -> str:
+    """Prefer cryptographically verified HTTP caller identity over caller-supplied user_id."""
+    principal = get_current_principal()
+    if principal is not None and principal.auth_provider != "service_token":
+        return principal.user_id
+    return requested_user_id
+
+
+def _guard_mcp_demo_dataset(tool_name: str, *, required_permission: Optional[str] = None) -> Optional[str]:
+    """Enforce RBAC and prevent non-demo tenants from reading Project Alpha data through direct MCP calls."""
+    ctx = get_current_tenant_context()
+    if ctx is None:
+        return None
+    if required_permission and not ctx.has_permission(required_permission):
+        return json.dumps(
+            {
+                "error": "permission_denied",
+                "detail": f"Permission '{required_permission}' is required to invoke MCP tool '{tool_name}'.",
+            }
+        )
+    if not is_demo_project_alpha_context(ctx):
+        return json.dumps(
+            {
+                "error": "empty_tenant_workspace",
+                "workspace_id": ctx.workspace_id,
+                "project_id": ctx.project_id,
+                "detail": f"Workspace '{ctx.workspace_id}' is isolated from Project Alpha and has no records for '{tool_name}' yet.",
+            }
+        )
+    return None
 
 
 def _get_runtime() -> tuple[AmberOrchestrator, MultiDayEventSimulator]:
@@ -123,6 +157,9 @@ def send_rfq_batch_mcp(
     deadline_date: Optional[str] = None,
 ) -> str:
     """Send RFQs to multiple vendors via Vendor Mail & open an RFQ barrier in PostgreSQL."""
+    blocked = _guard_mcp_demo_dataset("send_rfq_batch_mcp", required_permission="rfq:send")
+    if blocked:
+        return blocked
     from src.tools.vendor_mail import send_rfq_batch
 
     orch, _ = _get_runtime()
@@ -147,6 +184,9 @@ def fetch_vendor_mailbox_mcp(
     job_id: Optional[str] = None,
 ) -> str:
     """Read synchronized Vendor Mail inbox/outbox, quotations, RFQ barriers, and payment approvals from PostgreSQL."""
+    blocked = _guard_mcp_demo_dataset("fetch_vendor_mailbox_mcp", required_permission="vendor:read")
+    if blocked:
+        return blocked
     from src.tools.vendor_mail import fetch_vendor_mailbox
 
     orch, _ = _get_runtime()
@@ -207,6 +247,9 @@ def issue_po_and_payment_approval_email_mcp(
     note: str = "",
 ) -> str:
     """Record PO + Payment Approval in Supabase PostgreSQL and send confirmation mail back to Vendor Mail."""
+    blocked = _guard_mcp_demo_dataset("issue_po_and_payment_approval_email_mcp", required_permission="payment:approve")
+    if blocked:
+        return blocked
     from src.tools.vendor_mail import issue_po_and_payment_approval_email
 
     orch, _ = _get_runtime()
@@ -247,6 +290,9 @@ def check_spec_compliance(
     submittal_doc_path: str,
 ) -> str:
     """[Specialist 1: Spec Compliance Checker] Compare a project spec PDF against a submittal or bid PDF."""
+    blocked = _guard_mcp_demo_dataset("check_spec_compliance", required_permission="project:read")
+    if blocked:
+        return blocked
     from src.specialists.compliance_server import evaluate_compliance
 
     orch, _ = _get_runtime()
@@ -257,6 +303,9 @@ def check_spec_compliance(
 @mcp.tool()
 def score_submittal_schedule_risk(as_of_date: str, overdue_gt_days: int = 7) -> str:
     """[Specialist 2: Schedule Risk Scorer] Rank overdue submittals by CPM critical-path impact."""
+    blocked = _guard_mcp_demo_dataset("score_submittal_schedule_risk", required_permission="project:read")
+    if blocked:
+        return blocked
     from src.specialists.risk_scorer_server import compute_submittal_schedule_risk
 
     orch, _ = _get_runtime()
@@ -267,6 +316,9 @@ def score_submittal_schedule_risk(as_of_date: str, overdue_gt_days: int = 7) -> 
 @mcp.tool()
 def score_package_delivery_risk(package_id: str, target_date: str) -> str:
     """[Specialist 2: Schedule Risk Scorer] Evaluate delivery schedule risk for all bids in a package."""
+    blocked = _guard_mcp_demo_dataset("score_package_delivery_risk", required_permission="project:read")
+    if blocked:
+        return blocked
     from src.specialists.risk_scorer_server import compute_package_delivery_risk
 
     orch, _ = _get_runtime()
@@ -281,6 +333,9 @@ def level_package_bids(
     target_date: Optional[str] = None,
 ) -> str:
     """[Specialist 3: Bid Leveling Specialist] Level all bids for a package in INR, exposing hidden exclusions."""
+    blocked = _guard_mcp_demo_dataset("level_package_bids", required_permission="sourcing:evaluate")
+    if blocked:
+        return blocked
     from src.specialists.bid_leveling_server import level_bids_for_package
 
     orch, _ = _get_runtime()
@@ -298,6 +353,9 @@ def draft_vendor_followup(
     as_of_date: Annotated[str, Field(description="Current simulated project date in YYYY-MM-DD format")],
 ) -> str:
     """[Specialist 4: Vendor Comms Drafter] Draft a source-grounded vendor follow-up email for human approval."""
+    blocked = _guard_mcp_demo_dataset("draft_vendor_followup", required_permission="rfq:prepare")
+    if blocked:
+        return blocked
     from src.specialists.comms_drafter_server import draft_followup_email
 
     orch, _ = _get_runtime()
@@ -314,6 +372,9 @@ def assess_project_risks(
     package_id: Optional[str] = None,
 ) -> str:
     """[Specialist 5: Risk Assessment Agent] Score construction schedule cascade, budget overrun, and price-hike risks."""
+    blocked = _guard_mcp_demo_dataset("assess_project_risks", required_permission="project:read")
+    if blocked:
+        return blocked
     from src.specialists.risk_assessment_server import compute_project_risks
 
     orch, _ = _get_runtime()
@@ -336,6 +397,9 @@ def inspect_project_documents(
     category: Optional[str] = None,
 ) -> str:
     """[Specialist 6: Document Intelligence Agent] Search PDFs, Excel trackers, submittals, and pgvector RAG chunks."""
+    blocked = _guard_mcp_demo_dataset("inspect_project_documents", required_permission="project:read")
+    if blocked:
+        return blocked
     from src.specialists.document_intelligence_server import inspect_documents_and_knowledge
 
     orch, _ = _get_runtime()
@@ -446,6 +510,9 @@ def search_vendor_catalog_mcp(
     query: Optional[str] = None,
 ) -> str:
     """Search Supabase vendor product catalog SKUs with specs, stock, MOQ, pricing, discounts, lead time & warranty."""
+    blocked = _guard_mcp_demo_dataset("search_vendor_catalog_mcp", required_permission="vendor:read")
+    if blocked:
+        return blocked
     from src.storage.ecosystem_store import EcosystemStore
 
     orch, _ = _get_runtime()
@@ -460,6 +527,9 @@ def evaluate_product_sourcing_mcp(
     rfq_id: Optional[str] = None,
 ) -> str:
     """Parse purchase requirements, match unit-normalized specs, calculate landed cost & delivery dates, and rank 3 options."""
+    blocked = _guard_mcp_demo_dataset("evaluate_product_sourcing_mcp", required_permission="sourcing:evaluate")
+    if blocked:
+        return blocked
     from src.sourcing.decision_engine import evaluate_sourcing_request
     from src.sourcing.requirement_parser import parse_purchase_requirement
     from src.storage.ecosystem_store import EcosystemStore
@@ -485,10 +555,11 @@ def create_sourcing_rfq_mcp(
     orch, _ = _get_runtime()
     eco = EcosystemStore(orch.store, orch.settings.data_dir)
     vids = json.loads(vendor_ids_json) if isinstance(vendor_ids_json, str) else list(vendor_ids_json)
+    eff_uid = _effective_mcp_user_id(user_id)
     return json.dumps(
         eco.create_sourcing_rfq(
             material_id=material_id,
-            user_id=user_id,
+            user_id=eff_uid,
             quantity=quantity,
             budget_limit_inr=budget_limit_inr,
             deadline_date=deadline_date,
@@ -514,15 +585,19 @@ def create_purchase_order_mcp(
     user_id: str = "guest",
 ) -> str:
     """Create an idempotent Purchase Order only when explicitly confirmed (`confirmed=True`)."""
+    blocked = _guard_mcp_demo_dataset("create_purchase_order_mcp", required_permission="po:approve")
+    if blocked:
+        return blocked
     if not confirmed:
         return json.dumps({"error": "Explicit authorization (`confirmed=True`) is required before PO creation."})
     from src.storage.ecosystem_store import EcosystemStore
 
     orch, _ = _get_runtime()
     eco = EcosystemStore(orch.store, orch.settings.data_dir)
+    eff_uid = _effective_mcp_user_id(user_id)
     return json.dumps(
         eco.create_idempotent_po(
-            user_id=user_id,
+            user_id=eff_uid,
             vendor_id=vendor_id,
             material_id=material_id,
             sku_id=sku_id,
@@ -540,6 +615,9 @@ def create_purchase_order_mcp(
 @mcp.tool()
 def get_ecosystem_dashboard_mcp(role: str = "client", vendor_id: Optional[str] = None) -> str:
     """Retrieve reconciled client-side or strictly isolated vendor-side procurement KPIs from Supabase."""
+    blocked = _guard_mcp_demo_dataset("get_ecosystem_dashboard_mcp", required_permission="project:read")
+    if blocked:
+        return blocked
     from src.storage.ecosystem_store import EcosystemStore
 
     orch, _ = _get_runtime()
@@ -559,6 +637,9 @@ def get_daily_project_report_context_mcp(
     timezone_name: str = "Asia/Kolkata",
 ) -> str:
     """Retrieve strict date-bounded daily project status, planned vs actual progress, procurement, financials, workforce, issues & recommendations."""
+    blocked = _guard_mcp_demo_dataset("get_daily_project_report_context_mcp", required_permission="report:read")
+    if blocked:
+        return blocked
     from src.reports.daily_analytics import build_daily_project_report_data
     from src.storage.daily_report_store import DailyReportStore
     from src.storage.ecosystem_store import EcosystemStore
@@ -583,14 +664,18 @@ def generate_daily_project_pdf_mcp(
     user_id: str = "guest",
 ) -> str:
     """Generate and validate a downloadable Amber_Project_Daily_Report_YYYY-MM-DD.pdf report & persist metadata in Supabase."""
+    blocked = _guard_mcp_demo_dataset("generate_daily_project_pdf_mcp", required_permission="report:generate")
+    if blocked:
+        return blocked
     from src.reports.daily_service import generate_daily_project_report
 
     orch, _ = _get_runtime()
+    eff_uid = _effective_mcp_user_id(user_id)
     res = generate_daily_project_report(
         orch.store,
         orch.settings.data_dir,
         project_id=project_id,
-        user_id=user_id,
+        user_id=eff_uid,
         timezone_name=timezone_name,
         explicit_date=explicit_date,
         llm_client=orch.llm,
@@ -620,21 +705,22 @@ def get_daily_report_download_mcp(report_id: str, user_id: str = "guest") -> str
     from datetime import datetime, timezone
 
     orch, _ = _get_runtime()
+    eff_uid = _effective_mcp_user_id(user_id)
     meta = DailyReportStore(orch.store, orch.settings.data_dir).get_generated_report(report_id)
     if not meta:
         return json.dumps({"error": f"Daily report '{report_id}' not found."})
     try:
-        authorize_report_access(meta, user_id=user_id)
+        authorize_report_access(meta, user_id=eff_uid)
     except PermissionError as exc:
         return json.dumps({"error": str(exc)})
     exp = int(datetime.now(timezone.utc).timestamp()) + 3600
-    sig = sign_report_token(report_id, user_id, exp)
+    sig = sign_report_token(report_id, eff_uid, exp)
     return json.dumps(
         {
             "report_id": report_id,
             "filename": meta["filename"],
             "file_size_bytes": meta["file_size_bytes"],
-            "signed_download_url": f"/api/reports/daily/{report_id}/download?exp={exp}&sig={sig}&uid={user_id}",
+            "signed_download_url": f"/api/reports/daily/{report_id}/download?exp={exp}&sig={sig}&uid={eff_uid}",
         },
         default=str,
     )

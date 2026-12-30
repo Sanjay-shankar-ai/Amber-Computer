@@ -1,14 +1,14 @@
 """Custom LangGraph StateGraph wiring with PostgresSaver (Supabase PostgreSQL 17 ONLY)."""
 from __future__ import annotations
 
-import re
+import threading
 from pathlib import Path
 from typing import Any, Optional
 
 import psycopg
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
-from psycopg.rows import dict_row
+from psycopg_pool import PoolTimeout
 
 from src.orchestrator.nodes.approval_gate import make_approval_gate_node
 from src.orchestrator.nodes.event_handler import make_event_handler_node
@@ -24,6 +24,38 @@ from src.orchestrator.nodes.router import make_router_node
 from src.orchestrator.nodes.side_effect import make_side_effect_node
 from src.orchestrator.nodes.verifier import make_verifier_node
 from src.orchestrator.state import AgentState, OrchestratorDeps
+from src.storage.pg_adapter import PostgresPoolAdapter, _translate_pg_error
+from src.utils.errors import DatabaseConfigError
+
+_CKPT_SETUP_LOCK = threading.RLock()
+_CKPT_SETUP_KEYS: set[str] = set()
+
+
+class _CheckpointerLifecycleHandle:
+    """Manages lazy PostgresSaver.setup() atop the shared PostgresPoolAdapter without opening a duplicate raw socket."""
+
+    def __init__(self, checkpointer: PostgresSaver, adapter: PostgresPoolAdapter, *, owns_adapter: bool = False) -> None:
+        self.checkpointer = checkpointer
+        self.adapter = adapter
+        self._owns_adapter = owns_adapter
+        self._setup_key = f"{adapter.dsn}::{adapter.schema_name or 'public'}"
+
+    def ensure_setup(self) -> None:
+        self.adapter.ensure_ready()
+        if not self.adapter.schema_name and self._setup_key in _CKPT_SETUP_KEYS:
+            return
+        with _CKPT_SETUP_LOCK:
+            if not self.adapter.schema_name and self._setup_key in _CKPT_SETUP_KEYS:
+                return
+            try:
+                self.checkpointer.setup()
+            except (PoolTimeout, psycopg.OperationalError, psycopg.InterfaceError) as exc:
+                raise _translate_pg_error(exc, self.adapter.masked_dsn) from exc
+            _CKPT_SETUP_KEYS.add(self._setup_key)
+
+    def close(self) -> None:
+        if self._owns_adapter:
+            self.adapter.close()
 
 
 def build_amber_graph(
@@ -31,36 +63,33 @@ def build_amber_graph(
     checkpoint_db_path: Path | str,
     database_url: Optional[str] = None,
     pg_schema: Optional[str] = None,
+    *,
+    defer_init: bool = False,
 ) -> tuple[Any, Any]:
     """Build and compile the unified Amber Computer LangGraph StateGraph using Supabase PostgreSQL."""
-    dsn = (database_url or "").strip()
-    if not dsn.lower().startswith(("postgresql://", "postgres://")):
-        from src.config import get_settings
+    # Reuse StateStore's shared, health-checked PostgresPoolAdapter when available to avoid
+    # fragile raw unpooled connections and duplicate connection pools.
+    store_adapter: Optional[PostgresPoolAdapter] = getattr(deps.store, "pg_adapter", None)
+    owns_adapter = False
+    if store_adapter is not None:
+        adapter = store_adapter
+    else:
+        dsn = (database_url or "").strip()
+        if not dsn.lower().startswith(("postgresql://", "postgres://")):
+            from src.config import get_settings
 
-        dsn = (get_settings().database_url or "").strip()
-    if not dsn.lower().startswith(("postgresql://", "postgres://")):
-        raise RuntimeError("DATABASE_URL (Supabase PostgreSQL 17) is required for LangGraph PostgresSaver; SQLite is disabled.")
+            dsn = (get_settings().database_url or "").strip()
+        if not dsn.lower().startswith(("postgresql://", "postgres://")):
+            raise DatabaseConfigError(
+                "DATABASE_URL (Supabase PostgreSQL 17) is required for LangGraph PostgresSaver; SQLite is disabled."
+            )
+        adapter = PostgresPoolAdapter(dsn, schema_name=pg_schema, defer_init=defer_init)
+        owns_adapter = True
 
-    conn_kwargs: dict[str, Any] = {
-        "autocommit": True,
-        "prepare_threshold": None,
-        "row_factory": dict_row,
-    }
-    schema_clean = (pg_schema or "").strip()
-    if schema_clean:
-        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", schema_clean):
-            raise ValueError(f"Invalid PostgreSQL schema name: {schema_clean}")
-        conn_kwargs["options"] = f"-c search_path={schema_clean},public"
-
-    conn = psycopg.connect(dsn, **conn_kwargs)
-    if schema_clean:
-        from src.storage.pg_adapter import register_schema_connection
-
-        register_schema_connection(schema_clean, conn)
-        conn.execute(f"CREATE SCHEMA IF NOT EXISTS {schema_clean}")
-        conn.execute(f"SET search_path TO {schema_clean}, public")
-    checkpointer = PostgresSaver(conn)
-    checkpointer.setup()
+    checkpointer = PostgresSaver(adapter.pool)
+    ckpt_handle = _CheckpointerLifecycleHandle(checkpointer, adapter, owns_adapter=owns_adapter)
+    if not defer_init:
+        ckpt_handle.ensure_setup()
 
     builder = StateGraph(AgentState)
 
@@ -175,4 +204,4 @@ def build_amber_graph(
     builder.add_edge("reporter", END)
 
     compiled = builder.compile(checkpointer=checkpointer)
-    return compiled, conn
+    return compiled, ckpt_handle

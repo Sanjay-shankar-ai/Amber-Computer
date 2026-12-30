@@ -6,11 +6,12 @@ import json
 import uuid
 from typing import Any, Optional
 
+from starlette.requests import Request
+
 from src.api.starlette_router import (
     APIRouter,
     File,
     Form,
-    Header,
     HTTPException,
     Query,
     Response,
@@ -19,6 +20,8 @@ from src.api.starlette_router import (
 )
 
 from src.api.routes.jobs_and_reports import SimulationEventRequest
+from src.auth.security import require_verified_user_id
+from src.auth.tenant import get_current_tenant_context
 from src.chat.document_memory import DocumentMemoryService
 from src.chat.intent_router import classify_intent
 from src.chat.query_service import QueryDrivenChatService
@@ -36,6 +39,7 @@ from src.storage.audit_log import (
     render_audit_markdown,
     sync_audit_markdown_document,
 )
+from src.storage.security_audit import record_security_audit
 from src.tools.vendor_mail import build_briefing_reminders
 from src.utils.formatting import usd_to_inr
 
@@ -63,23 +67,16 @@ def build_chat_and_project_router(runtime: Any, cfg: Settings) -> APIRouter:
             llm_client=runtime.orchestrator.llm,
         )
 
-    def _resolve_user_id(
-        authorization: Optional[str] = None,
-        x_user_id: Optional[str] = None,
-        fallback_user_id: Optional[str] = None,
-    ) -> str:
-        if authorization and authorization.lower().startswith("bearer "):
-            tok = authorization[7:].strip()
-            if tok:
-                user = runtime.orchestrator.store.get_user_by_token(tok)
-                if not user:
-                    raise HTTPException(status_code=401, detail="Invalid or expired session token.")
-                return str(user["user_id"])
-        if x_user_id and x_user_id.strip():
-            return x_user_id.strip()
-        if fallback_user_id and fallback_user_id.strip():
-            return fallback_user_id.strip()
-        return "guest"
+    def _resolve_user_id(request: Request) -> str:
+        """Derive caller identity strictly from cryptographically verified request principal."""
+        return require_verified_user_id(request, runtime, cfg)
+
+    def _effective_session_id(requested_session_id: Optional[str] = None) -> str:
+        """Bind mutable workspace session strictly to verified tenant/demo sandbox namespace."""
+        ctx = get_current_tenant_context()
+        if ctx is not None:
+            return ctx.session_namespace
+        return (requested_session_id or "CHAT-ALPHA-MAIN").strip() or "CHAT-ALPHA-MAIN"
 
     def _project_service() -> ProjectViewService:
         return ProjectViewService(
@@ -92,14 +89,16 @@ def build_chat_and_project_router(runtime: Any, cfg: Settings) -> APIRouter:
     @router.get("/pending")
     @router.get("/api/pending")
     def get_pending_items(session_id: str = Query(default="CHAT-ALPHA-MAIN")) -> dict[str, Any]:
-        return _chat_service().get_pending(session_id).model_dump()
+        return _chat_service().get_pending(_effective_session_id(session_id)).model_dump()
 
     @router.get("/api/pending/stream")
     async def stream_pending(session_id: str = Query(default="CHAT-ALPHA-MAIN")) -> StreamingResponse:
+        eff_sid = _effective_session_id(session_id)
+
         async def _gen():
             last_sig = ""
             for _ in range(30):
-                p = _chat_service().get_pending(session_id).model_dump()
+                p = _chat_service().get_pending(eff_sid).model_dump()
                 sig = f"{p['count']}:{[i['item_id'] for i in p['items']]}:{p['simulated_day']}"
                 if sig != last_sig:
                     last_sig = sig
@@ -112,17 +111,15 @@ def build_chat_and_project_router(runtime: Any, cfg: Settings) -> APIRouter:
     @router.post("/api/chat/query")
     def chat_query(
         req: ChatQueryRequest,
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
+        request: Request,
     ) -> dict[str, Any]:
-        uid = _resolve_user_id(authorization, x_user_id, req.user_id)
+        uid = _resolve_user_id(request)
         req.user_id = uid
+        req.session_id = _effective_session_id(req.session_id)
         try:
             return _chat_service().handle_query(req).model_dump()
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc))
 
     def _describe_query_progress(intent: str, query: str) -> tuple[str, list[str]]:
         """Map analyzed intent to accurate visual indicator mode ('typing' or 'steps') and step messages."""
@@ -219,14 +216,15 @@ def build_chat_and_project_router(runtime: Any, cfg: Settings) -> APIRouter:
     @router.post("/api/chat/query/stream")
     async def chat_query_stream(
         req: ChatQueryRequest,
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
+        request: Request,
     ) -> StreamingResponse:
         """Analyze the query first, stream contextual visual progress events via SSE, then return the final response."""
-        uid = _resolve_user_id(authorization, x_user_id, req.user_id)
+        uid = _resolve_user_id(request)
         req.user_id = uid
+        eff_sid = _effective_session_id(req.session_id)
+        req.session_id = eff_sid
         svc = _chat_service()
-        sid = req.session_id or svc.default_session_id
+        sid = eff_sid
 
         async def _sse():
             def _fmt(event_name: str, payload: dict[str, Any]) -> str:
@@ -272,7 +270,11 @@ def build_chat_and_project_router(runtime: Any, cfg: Settings) -> APIRouter:
                     intent_name = cls.intent if cls else "general_project_question"
                     mode, steps = _describe_query_progress(intent_name, req.query)
                     _emit("progress", {"mode": mode, "label": steps[0], "intent": intent_name})
-                    return svc.handle_query(req, precomputed_intent=cls).model_dump()
+                    return svc.handle_query(
+                        req,
+                        precomputed_intent=cls,
+                        precomputed_context=(mem, msgs, resolved_ctx, known_vendors, known_materials),
+                    ).model_dump()
                 finally:
                     set_stream_emitter(None)
 
@@ -298,7 +300,10 @@ def build_chat_and_project_router(runtime: Any, cfg: Settings) -> APIRouter:
             except PermissionError as exc:
                 yield _fmt("error", {"detail": str(exc)})
             except Exception as exc:
-                yield _fmt("error", {"detail": str(exc)})
+                from src.utils.errors import classify_backend_exception
+
+                _, err_payload = classify_backend_exception(exc)
+                yield _fmt("error", err_payload)
 
         return StreamingResponse(_sse(), media_type="text/event-stream")
 
@@ -306,22 +311,35 @@ def build_chat_and_project_router(runtime: Any, cfg: Settings) -> APIRouter:
     @router.post("/api/chat/approvals/decide")
     def chat_decide_approvals(
         req: BatchApprovalRequest,
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
+        request: Request,
     ) -> dict[str, Any]:
-        uid = _resolve_user_id(authorization, x_user_id, req.user_id)
+        uid = _resolve_user_id(request)
         req.user_id = uid
+        req.session_id = _effective_session_id(req.session_id)
+        ctx = get_current_tenant_context()
         if req.conversation_id:
             conv = runtime.orchestrator.store.get_conversation(req.conversation_id, user_id=uid)
             if conv is None and runtime.orchestrator.store.get_conversation(req.conversation_id) is not None:
                 raise HTTPException(status_code=403, detail="Unauthorized for this conversation's approvals.")
         try:
             with runtime._lock:
-                return _chat_service().decide_approvals(req).model_dump()
+                res = _chat_service().decide_approvals(req).model_dump()
+                record_security_audit(
+                    runtime.orchestrator.store,
+                    action="workflow.approval_decide",
+                    outcome="SUCCESS",
+                    actor_user_id=uid,
+                    actor_roles=(ctx.verified_roles if ctx else ()),
+                    organization_id=(ctx.organization_id if ctx else None),
+                    workspace_id=(ctx.workspace_id if ctx else None),
+                    project_id=(ctx.project_id if ctx else None),
+                    resource_type="chat_approval_batch",
+                    resource_id=req.conversation_id or req.session_id,
+                    metadata={"decision_count": len(req.decisions)},
+                )
+                return res
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc))
 
     @router.post("/api/chat/pending/{event_id}/ack")
     def acknowledge_pending_reply(
@@ -372,24 +390,24 @@ def build_chat_and_project_router(runtime: Any, cfg: Settings) -> APIRouter:
         conversation_id: Optional[str] = Form(None),
         use_llm: bool = Form(True),
     ) -> dict[str, Any]:
+        eff_sid = _effective_session_id(session_id)
         try:
             content_bytes = await file.read()
             with runtime._lock:
                 return _chat_service().upload_document_to_memory(
                     filename=file.filename or "document.pdf",
                     content_bytes=content_bytes,
-                    session_id=session_id,
+                    session_id=eff_sid,
                     conversation_id=conversation_id or None,
                     use_llm=use_llm,
                 )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc))
 
     @router.get("/api/chat/documents")
     def list_memorized_documents(session_id: str = Query(default="CHAT-ALPHA-MAIN")) -> dict[str, Any]:
-        res = _doc_memory_service().list_memory(session_id)
+        eff_sid = _effective_session_id(session_id)
+        res = _doc_memory_service().list_memory(eff_sid)
         return {
             "session_id": res["session_id"],
             "documents_count": res["documents_count"],
@@ -402,9 +420,14 @@ def build_chat_and_project_router(runtime: Any, cfg: Settings) -> APIRouter:
     def delete_memorized_document(
         doc_id: str, session_id: str = Query(default="CHAT-ALPHA-MAIN")
     ) -> dict[str, Any]:
-        if not runtime.orchestrator.store.delete_uploaded_document(doc_id):
+        eff_sid = _effective_session_id(session_id)
+        udoc = runtime.orchestrator.store.get_uploaded_document(doc_id)
+        if not udoc:
             raise HTTPException(status_code=404, detail="Uploaded document not found")
-        res = _doc_memory_service().list_memory(session_id)
+        if str(udoc.get("session_id") or "") != eff_sid:
+            raise HTTPException(status_code=403, detail="Unauthorized: document belongs to another workspace session.")
+        runtime.orchestrator.store.delete_uploaded_document(doc_id)
+        res = _doc_memory_service().list_memory(eff_sid)
         return {
             "deleted": True,
             "doc_id": doc_id,
@@ -531,36 +554,35 @@ def build_chat_and_project_router(runtime: Any, cfg: Settings) -> APIRouter:
 
     @router.get("/api/conversations")
     def list_conversations(
+        request: Request,
         session_id: Optional[str] = Query(default=None),
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
     ) -> list[dict[str, Any]]:
-        uid = _resolve_user_id(authorization, x_user_id)
-        return runtime.orchestrator.store.list_conversations(session_id=session_id, user_id=uid)
+        uid = _resolve_user_id(request)
+        eff_sid = _effective_session_id(session_id)
+        return runtime.orchestrator.store.list_conversations(session_id=eff_sid, user_id=uid)
 
     @router.post("/api/conversations")
     def create_conversation(
         req: CreateConversationRequest,
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
+        request: Request,
     ) -> dict[str, Any]:
-        uid = _resolve_user_id(authorization, x_user_id, req.user_id)
+        uid = _resolve_user_id(request)
+        eff_sid = _effective_session_id(req.session_id)
         cid = (req.conversation_id or "").strip() or f"CONV-{uuid.uuid4().hex[:10].upper()}"
         existing_other = runtime.orchestrator.store.get_conversation(cid)
-        if existing_other is not None and (existing_other.get("user_id") or "guest") != uid:
+        if existing_other is not None and (existing_other.get("user_id") or "") != uid:
             raise HTTPException(status_code=403, detail="Unauthorized for this conversation.")
         return runtime.orchestrator.store.create_conversation(
-            cid, session_id=req.session_id, title=req.title, user_id=uid
+            cid, session_id=eff_sid, title=req.title, user_id=uid
         )
 
     @router.get("/api/conversations/batch")
     def get_conversations_batch(
+        request: Request,
         ids: str = Query(default=""),
         include_memory: bool = Query(default=False),
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
     ) -> dict[str, Any]:
-        uid = _resolve_user_id(authorization, x_user_id)
+        uid = _resolve_user_id(request)
         id_list = [part.strip() for part in (ids or "").split(",") if part.strip()][:10]
         items = runtime.orchestrator.store.get_conversations_batch(
             id_list, user_id=uid, include_memory=include_memory
@@ -570,11 +592,10 @@ def build_chat_and_project_router(runtime: Any, cfg: Settings) -> APIRouter:
     @router.get("/api/conversations/{conversation_id}")
     def get_conversation_detail(
         conversation_id: str,
+        request: Request,
         include_memory: bool = Query(default=True),
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
     ) -> dict[str, Any]:
-        uid = _resolve_user_id(authorization, x_user_id)
+        uid = _resolve_user_id(request)
         bundle, other_owner = runtime.orchestrator.store.get_conversation_bundle(
             conversation_id, user_id=uid, include_memory=include_memory
         )
@@ -587,10 +608,9 @@ def build_chat_and_project_router(runtime: Any, cfg: Settings) -> APIRouter:
     @router.get("/api/conversations/{conversation_id}/memory")
     def get_conversation_memory_state(
         conversation_id: str,
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
+        request: Request,
     ) -> dict[str, Any]:
-        uid = _resolve_user_id(authorization, x_user_id)
+        uid = _resolve_user_id(request)
         conv = runtime.orchestrator.store.get_conversation(conversation_id, user_id=uid)
         if not conv:
             if runtime.orchestrator.store.get_conversation(conversation_id) is not None:
@@ -603,10 +623,9 @@ def build_chat_and_project_router(runtime: Any, cfg: Settings) -> APIRouter:
     def rename_conversation(
         conversation_id: str,
         req: RenameConversationRequest,
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
+        request: Request,
     ) -> dict[str, Any]:
-        uid = _resolve_user_id(authorization, x_user_id)
+        uid = _resolve_user_id(request)
         updated = runtime.orchestrator.store.rename_conversation(conversation_id, req.title, user_id=uid)
         if not updated:
             if runtime.orchestrator.store.get_conversation(conversation_id) is not None:
@@ -617,10 +636,9 @@ def build_chat_and_project_router(runtime: Any, cfg: Settings) -> APIRouter:
     @router.delete("/api/conversations/{conversation_id}")
     def delete_conversation(
         conversation_id: str,
-        authorization: Optional[str] = Header(default=None),
-        x_user_id: Optional[str] = Header(default=None),
+        request: Request,
     ) -> dict[str, Any]:
-        uid = _resolve_user_id(authorization, x_user_id)
+        uid = _resolve_user_id(request)
         if not runtime.orchestrator.store.delete_conversation(conversation_id, user_id=uid):
             if runtime.orchestrator.store.get_conversation(conversation_id) is not None:
                 raise HTTPException(status_code=403, detail="Unauthorized for this conversation.")

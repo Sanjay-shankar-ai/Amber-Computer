@@ -133,9 +133,24 @@ export function BidLevelingComparisonCard({
                     <span className="inline-flex h-5 items-center rounded-pill bg-navy px-2 font-mono text-[10.5px] font-semibold text-white">
                       #{row.rank} · {row.bid_id}
                     </span>
-                    <span className="text-xs font-semibold text-navy">{row.vendor_name}</span>
+                    <span className="text-xs font-semibold text-navy break-words">{row.vendor_name}</span>
+                    {isWinner && (
+                      <span className="rounded-full bg-status-success-bg px-2 py-0.5 text-[10px] font-semibold text-status-success">
+                        Recommended
+                      </span>
+                    )}
+                    {hasDeviations && (
+                      <span className="rounded-full bg-status-risk-bg px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-status-risk">
+                        Non-Compliant
+                      </span>
+                    )}
+                    {!hasDeviations && isIncomplete && (
+                      <span className="rounded-full bg-status-warning-bg px-2 py-0.5 text-[10px] font-semibold text-status-warning-ink">
+                        Incomplete Bid
+                      </span>
+                    )}
                     {row.model_number && (
-                      <span className="font-mono text-[10.5px] text-ink-muted">
+                      <span className="font-mono text-[10.5px] text-ink-muted break-all">
                         {row.model_number}
                       </span>
                     )}

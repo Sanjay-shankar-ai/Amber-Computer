@@ -5,10 +5,13 @@ from typing import Any
 
 from langchain_core.messages import AIMessage
 
+from src.auth.tenant import get_current_tenant_context, revalidate_workflow_authorization
 from src.orchestrator.nodes.planner import assign_canonical_idempotency_key
 from src.orchestrator.state import AgentState, OrchestratorDeps
 from src.schemas.planning import PlanStep
+from src.storage.security_audit import record_security_audit
 from src.tools.side_effects import place_purchase_order, send_vendor_email, update_submittal_log
+from src.utils.errors import AuthorizationError
 
 
 def make_side_effect_node(deps: OrchestratorDeps):
@@ -26,6 +29,30 @@ def make_side_effect_node(deps: OrchestratorDeps):
         action_type = step["target_name"]
         inputs = dict(step.get("inputs") or {})
         approval_id = state.get("pending_approval_id")
+
+        # Background or resumed workflows can NEVER bypass verified human approval & RBAC permissions
+        ctx = get_current_tenant_context()
+        required_perm_map = {
+            "send_email": "rfq:send",
+            "place_order": "po:approve",
+            "approve_payment_and_po": "payment:approve",
+            "update_submittal_log": "progress:update",
+        }
+        req_perm = required_perm_map.get(action_type)
+        if ctx is not None:
+            revalidate_workflow_authorization(job, ctx, required_permission=req_perm)
+
+        if not approval_id:
+            raise AuthorizationError(
+                f"Side-effect action '{action_type}' cannot execute without a verified human approval record.",
+                error_code="approval_required",
+            )
+        ap_rec = deps.store.get_approval(approval_id)
+        if not ap_rec or ap_rec.job_id != job_id or ap_rec.status not in ("APPROVED", "OVERRIDDEN"):
+            raise AuthorizationError(
+                f"Side-effect action '{action_type}' requires an APPROVED human decision (approval_id={approval_id}).",
+                error_code="approval_required",
+            )
 
         idem_key = step.get("idempotency_key")
         if not idem_key:
@@ -132,6 +159,21 @@ def make_side_effect_node(deps: OrchestratorDeps):
                 "active_route": "planner",
                 "state_digest": deps.store.build_state_digest(job_id),
             }
+
+        if ctx is not None:
+            record_security_audit(
+                deps.store,
+                action=f"workflow.side_effect.{action_type}",
+                outcome="SUCCESS",
+                actor_user_id=ctx.authenticated_user_id,
+                actor_roles=ctx.verified_roles,
+                organization_id=ctx.organization_id,
+                workspace_id=ctx.workspace_id,
+                project_id=ctx.project_id,
+                resource_type="side_effect",
+                resource_id=str(approval_id),
+                metadata={"job_id": job_id, "step_id": step_id, "executed": was_executed},
+            )
 
         new_status = "EXECUTED" if was_executed else "SKIPPED_DUPLICATE"
         summary = (

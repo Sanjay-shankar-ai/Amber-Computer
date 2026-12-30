@@ -37,9 +37,16 @@ class DiskResponseCache:
         schema_name: str = "",
         temperature: float = 0.1,
         json_mode: bool = False,
+        tenant_namespace: Optional[str] = None,
     ) -> str:
+        if tenant_namespace is None:
+            from src.auth.tenant import get_current_tenant_context
+
+            ctx = get_current_tenant_context()
+            tenant_namespace = ctx.cache_namespace() if ctx is not None else "global"
         payload = json.dumps(
             {
+                "tenant_namespace": tenant_namespace,
                 "provider": provider,
                 "model": model_name,
                 "system": system_prompt,
@@ -73,6 +80,7 @@ class DiskResponseCache:
         actual_model: str,
         prompt_tokens: int,
         completion_tokens: int,
+        actual_provider: Optional[str] = None,
     ) -> None:
         if not self.enabled:
             return
@@ -84,6 +92,7 @@ class DiskResponseCache:
         tmp = self.cache_dir / f"{key}.tmp"
         record = {
             "text": text,
+            "actual_provider": actual_provider,
             "actual_model": actual_model,
             "prompt_tokens": int(prompt_tokens),
             "completion_tokens": int(completion_tokens),

@@ -85,6 +85,26 @@ def _infer_vendor_from_text(
     return None, None
 
 
+_CHAT_ANALYTICAL_OR_HYPOTHETICAL_RE = re.compile(
+    r"(?:\?|"
+    r"^\s*(?:compare|find|list|show|which|what|who|when|where|why|how|can|could|should|would|"
+    r"did|do\s+i|does|is\s+there|are\s+there|any|analyze|analyse|evaluate|assess|explain|review|"
+    r"recover|mitigate|recommend|suggest|plan|check|draft|prepare|preview|if\b|suppose|assuming)\b|"
+    r"\b(?:without\s+(?:increasing|exceeding|raising)|avoid\s+(?:increasing|exceeding|overrun)|"
+    r"do\s+not\s+increase|don't\s+increase|no\s+budget\s+increase|budget[- ]?neutral|"
+    r"prevent\s+(?:budget\s+)?overrun|should\s+we|how\s+can\s+we|what\s+if|recovery\s+strateg|trade[- ]?off)\b)",
+    re.IGNORECASE,
+)
+
+_CHAT_DECLARATIVE_EVENT_RE = re.compile(
+    r"\b(?:vendor|supplier|they|meridian|northstar|apex|voltedge|helios|cascade|ironclad|crestline|"
+    r"vanguard|summit|we\s+(?:sent|shared|proposed|fixed|set|received)|"
+    r"(?:replied|notified|informed|quoted|revised|hiked|raised|increased)\s+(?:the\s+|their\s+|our\s+)?(?:budget|price|quote|cost|amount)|"
+    r"(?:record|log|track|save|note)\s+(?:that\s+|this\s+)?(?:budget|price|quote))\b",
+    re.IGNORECASE,
+)
+
+
 def detect_and_record_budget_event(
     *,
     store: StateStore,
@@ -101,19 +121,21 @@ def detect_and_record_budget_event(
     if not text or not text.strip():
         return None
     low = text.lower()
-    if source_channel == "chat" and (
-        "?" in low
-        or re.match(
-            r"^\s*(?:compare|find|list|show|which|what|who|when|did|do\s+i|is\s+there|any)\b",
-            low,
-        )
-    ):
-        return None
+    if source_channel == "chat":
+        # Never treat analytical, decision-making, hypothetical, or negated-increase questions as budget revisions
+        if _CHAT_ANALYTICAL_OR_HYPOTHETICAL_RE.search(low):
+            return None
+        if not _CHAT_DECLARATIVE_EVENT_RE.search(low) and not _PRICE_SPAN_RE.search(text):
+            return None
     has_budget_kw = any(k in low for k in ("budget", "quote", "price", "cost", "amount", "cap"))
     has_increase_kw = bool(_INCREASE_RE.search(text))
     has_sent_kw = bool(_SENT_BUDGET_RE.search(text))
     if not (has_budget_kw and (has_increase_kw or has_sent_kw)):
         return None
+    if source_channel == "chat" and not _PRICE_SPAN_RE.search(text) and not explicit_vendor_name:
+        # Avoid false-positive alerts in chat when no actual rupee figure or explicit vendor revision is stated
+        if not re.search(r"\b(?:replied|notified|informed|quoted|hiked|raised)\b", low):
+            return None
 
     mem_contacts = store.list_vendor_contacts_memory(session_id)
     prior_alerts = store.list_vendor_budget_alerts(session_id)

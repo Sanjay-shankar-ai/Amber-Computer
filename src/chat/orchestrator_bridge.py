@@ -6,6 +6,7 @@ import json
 import re
 from typing import Any, Optional
 
+from src.auth.tenant import get_current_tenant_context
 from src.chat.answer_enhancer import enhance_answer_with_llm
 from src.chat.handlers import add_days as _add_days, stable_id as _stable_id
 from src.chat.memory_manager import parse_delay_scope
@@ -65,44 +66,94 @@ _AGENTIC_MARKERS = (
 )
 
 
+_DOMAIN_SIGNAL_PATTERNS = (
+    ("schedule", re.compile(r"\b(schedule|delay|delayed|critical[- ]?path|float|finish\s+on\s+time|completion\s+date|timeline|recover)\b", re.IGNORECASE)),
+    ("financial", re.compile(r"\b(budget|cost|overrun|headroom|uncommitted|spend|capex|financial|savings|exposure|switching\s+cost|without\s+increasing)\b", re.IGNORECASE)),
+    ("procurement", re.compile(r"\b(vendor|supplier|quotation|quote|bid|rfq|purchase\s+order|po\b|retain|replace|switch|expedit|sourcing)\b", re.IGNORECASE)),
+    ("approvals", re.compile(r"\b(approval|submittal|pe\s+stamp|sign[- ]?off|compliance|spec(?:ification)?|certification)\b", re.IGNORECASE)),
+    ("risk", re.compile(r"\b(risk|risks|mitigat|trade[- ]?off|bottleneck|contradiction|conflict)\b", re.IGNORECASE)),
+    ("documents", re.compile(r"\b(uploaded|latest\s+quotation|new\s+quotation|revised\s+quote|document|pdf|contract|drawing)\b", re.IGNORECASE)),
+)
+
+_HYPOTHETICAL_OR_DECISION_RE = re.compile(
+    r"\b(how\s+(?:can|could|should|do)\s+we|should\s+we\s+(?:still\s+)?(?:retain|keep|switch|replace|expedite|award|proceed)|"
+    r"what\s+if|suppose|assuming|without\s+increasing|budget[- ]?neutral|recover\s+(?:the\s+)?(?:project\s+)?schedule|"
+    r"trade[- ]?offs?|best\s+strategy|recovery\s+plan|re[- ]?evaluat|re[- ]?assess)\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_RFQ_DISPATCH_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:send|issue|dispatch|launch|initiate)\s+(?:an?\s+|the\s+|multi[- ]?vendor\s+)?(?:rfq|quotation\s+request|quote\s+request)\b",
+    re.IGNORECASE,
+)
+
+_ANALYTICAL_OR_PREVIEW_GUARD_RE = re.compile(
+    r"(?:\?|\b(?:should\s+we|can\s+we|could\s+we|would|compare|status|what|why|how|which|analyze|analyse|"
+    r"evaluate|recommend|draft|prepare|preview|without|late|resume|waiting|check\s+the\s+quotation)\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_multi_domain_or_decision_query(low: str) -> bool:
+    """Detect multi-domain analytical or decision-making queries that should route to LangGraph planning."""
+    if not low:
+        return False
+    domains_hit = sum(1 for _, pat in _DOMAIN_SIGNAL_PATTERNS if pat.search(low))
+    if domains_hit >= 2:
+        return True
+    return bool(_HYPOTHETICAL_OR_DECISION_RE.search(low))
+
+
 def _has_agentic_marker(low: str) -> bool:
     return (
         any(m in low for m in _AGENTIC_MARKERS)
         or is_project_risk_assessment_query(low)
+        or _is_multi_domain_or_decision_query(low)
         or ("submittal" in low and ("chase" in low or "7 day" in low or "seven day" in low))
     )
 
 
 def should_use_unified_orchestrator(query: str, cls: Any, *, use_llm: bool = True) -> bool:
-    """Route all non-trivial, open-ended, or multi-step jobs into Amber's unified 1.1+1.2+1.3 LangGraph."""
+    """Route multi-domain, decision-making, and complex jobs into Amber's unified LangGraph planner."""
     low = (query or "").strip().lower()
-    # Conversational chat and unrelated out-of-scope queries NEVER run construction LangGraph tools
-    if getattr(cls, "intent", None) in (
+    intent = getattr(cls, "intent", None)
+    # Pure conversational chat, explicit report generation, explicit reminders, and out-of-scope stay on fast paths
+    if intent in (
         "conversational",
         "reminders",
         "out_of_scope",
         "generate_report",
-        "document_memory_question",
-        "floor_product_question",
-        "vendor_info",
-        "product_sourcing",
     ):
         return False
     # Obvious unrelated trivia stays in trustworthiness abstention guard
-    if cls.intent == "out_of_scope" or any(
+    if any(
         bad in low
         for bad in ("president", "capital of", "weather", "recipe", "stock price", "cricket score", "football", "movie", "joke", "poem")
     ):
         return False
 
-    # Preserve fast deterministic handlers during offline use_llm=False unit test runs unless explicitly agentic
+    is_complex_multi = _is_multi_domain_or_decision_query(low)
+
+    # Simple single-domain lookups stay on deterministic fast paths UNLESS the query spans multiple domains or decisions
+    if intent in (
+        "document_memory_question",
+        "floor_product_question",
+        "vendor_info",
+        "product_sourcing",
+    ):
+        # Preserve dedicated product sourcing engine when no cross-domain schedule/approval/retention investigation is requested
+        if intent == "product_sourcing":
+            if re.search(r"\b(should\s+we\s+(?:still\s+)?retain|without\s+increasing|recover\s+(?:the\s+)?schedule|critical[- ]?path)\b", low):
+                return True
+            return False
+        return is_complex_multi
+
+    # Preserve fast deterministic handlers during offline use_llm=False runs unless explicitly agentic
     if not use_llm:
         return _has_agentic_marker(low)
 
-    # Interactive live session (use_llm=True):
-    # Direct factual cost/inventory slices use fast domain handlers;
-    # multi-step agentic workflows, delay analysis, vendor decisions, RFQs, and open-ended tasks use LangGraph.
-    if cls.intent in ("cost_budget", "materials_status") and not _has_agentic_marker(low):
+    # Direct factual cost/inventory slices use fast deterministic handlers; complex/multi-domain queries use LangGraph
+    if intent in ("cost_budget", "materials_status") and not _has_agentic_marker(low):
         return False
     return True
 
@@ -131,22 +182,98 @@ def execute_unified_chat_job(
     sim_day = int(job_sess["current_sim_day"])
     as_of_date = str(job_sess["as_of_date"])
 
-    # A. Multi-Vendor RFQ initiation right into Vendor Mail + Barrier
-    if any(tok in low for tok in ("send rfq", "rfq", "get quote", "get a quotation", "request quote", "send quotation request")) and not any(
-        w in low for w in ("late", "resume", "waiting", "check the quotation")
-    ):
+    # A. Multi-Vendor RFQ initiation ONLY on explicit imperative dispatch — NEVER on analytical questions or unauthorized demo roles
+    is_explicit_rfq_cmd = bool(_EXPLICIT_RFQ_DISPATCH_RE.search(q or "")) and not bool(
+        _ANALYTICAL_OR_PREVIEW_GUARD_RE.search(low)
+    )
+    if is_explicit_rfq_cmd:
+        tenant_ctx = get_current_tenant_context()
+        can_send_rfq = True
+        if tenant_ctx is not None:
+            can_send_rfq = "rfq:send" in tenant_ctx.verified_permissions and not tenant_ctx.is_demo_workspace
+        pkg_target = constraints.get("package_id") or q[:100]
         vendors_all = ws_read_json(service.data_dir, "vendors.json", []) or []
+        q_tokens = {t for t in re.findall(r"[a-z0-9]{4,}", low) if t not in ("send", "issue", "request", "quote", "quotation", "vendor", "vendors", "supplier", "suppliers")}
         matched_vids = [
             v["vendor_id"]
             for v in vendors_all
-            if any(k in f"{v.get('vendor_name','')} {v.get('trade','')}".lower() for k in ("switchgear", "electrical", "power", "generator"))
+            if q_tokens and any(tok in f"{v.get('vendor_name','')} {v.get('trade','')}".lower() for tok in q_tokens)
         ][:3] or [v["vendor_id"] for v in vendors_all[:3]]
+        vendor_names_preview = ", ".join(
+            str(v.get("vendor_name") or v["vendor_id"]) for v in vendors_all if v["vendor_id"] in set(matched_vids)
+        )
+
+        # Prevent duplicate active RFQ batches for the same package/session
+        existing_barriers = [
+            b
+            for b in service.store.list_rfq_barriers(job_id=session_id)
+            if str(b.get("status") or "").upper() in ("WAITING_ALL_QUOTES", "WAITING_QUOTES", "OPEN")
+            and str(b.get("package_or_item") or "").strip().lower() == str(pkg_target).strip().lower()
+        ]
+        if existing_barriers:
+            ex_b = existing_barriers[0]
+            return ChatQueryResponse(
+                currency="INR",
+                query_id=query_id,
+                session_id=session_id,
+                conversation_id=req.conversation_id,
+                intent="vendor_decision",
+                intent_confidence=0.95,
+                scope_note=f"Duplicate RFQ prevented — active barrier `{ex_b['rfq_batch_id']}` already open.",
+                answer_text=(
+                    f"An active Multi-Vendor RFQ (**`{ex_b['rfq_batch_id']}`**) for **{ex_b.get('package_or_item')}** "
+                    f"is already open (`{ex_b.get('status')}`), so no duplicate RFQ was created.\n\n"
+                    "You can inspect supplier responses in **Vendor Mail** or ask me to evaluate received quotations."
+                ),
+                rfq_barrier=ex_b,
+                pending_count=service.get_pending(session_id).count,
+                citations=[],
+                confidence=ConfidenceAssessment(
+                    score=0.95,
+                    rationale="Prevented duplicate RFQ batch creation by matching existing active RFQ barrier.",
+                    missing_data=[],
+                    requires_human_handoff=False,
+                ),
+                confidence_label="High confidence",
+                log_id=q_log_id,
+            )
+
+        if not can_send_rfq:
+            return ChatQueryResponse(
+                currency="INR",
+                query_id=query_id,
+                session_id=session_id,
+                conversation_id=req.conversation_id,
+                intent="vendor_decision",
+                intent_confidence=0.95,
+                scope_note="RFQ prepared as proposal only — external dispatch requires authorized procurement role.",
+                answer_text=(
+                    f"**RFQ Proposal Prepared (Not Dispatched — Approval & Authorization Required)**\n\n"
+                    f"- **Scope:** {pkg_target}\n"
+                    f"- **Candidate Suppliers:** {vendor_names_preview or ', '.join(matched_vids)}\n"
+                    f"- **Status:** `PROPOSED` (not sent)\n\n"
+                    "External supplier emails and live RFQ dispatch are restricted in the demonstration workspace role. "
+                    "You can still compare supplier options, review draft communications, or inspect existing quotations."
+                ),
+                pending_count=service.get_pending(session_id).count,
+                citations=[],
+                confidence=ConfidenceAssessment(
+                    score=0.94,
+                    rationale="Blocked unauthorized external RFQ dispatch for restricted demo workspace role while preserving analytical preview.",
+                    missing_data=[],
+                    requires_human_handoff=True,
+                ),
+                confidence_label="High confidence",
+                needs_human_review=True,
+                log_id=q_log_id,
+            )
+
         rfq_res = send_rfq_batch(
             service.store,
             service.data_dir,
             job_id=session_id,
             session_id=session_id,
-            package_or_item=constraints.get("package_id") or q[:100],
+            package_or_item=pkg_target,
             vendor_ids=matched_vids,
             budget_limit_inr=constraints.get("budget_limit_inr"),
             deadline_date=constraints.get("deadline_date"),
@@ -162,7 +289,7 @@ def execute_unified_chat_job(
             conversation_id=req.conversation_id,
             intent="vendor_decision",
             intent_confidence=0.94,
-            scope_note=f"1.3 Multi-Vendor RFQ Barrier `{barrier['rfq_batch_id']}` persisted in Supabase PostgreSQL",
+            scope_note=f"Multi-Vendor RFQ Barrier `{barrier['rfq_batch_id']}` persisted in PostgreSQL",
             answer_text=(
                 f"Initiated Multi-Vendor RFQ **`{barrier['rfq_batch_id']}`** in Vendor Mail for **{len(matched_vids)} vendor(s)** ({names}).\n\n"
                 f"**Status:** `WAITING_ALL_QUOTES` (0/{len(matched_vids)} quotations received). "
@@ -170,15 +297,15 @@ def execute_unified_chat_job(
             ),
             rfq_barrier=barrier,
             steps_taken=[
-                "1.1 Planner: Parsed RFQ objective & target constraints",
-                f"1.2 Comms Agent: Dispatched {len(matched_vids)} RFQ emails",
-                f"1.3 Event Engine: Opened barrier {barrier['rfq_batch_id']} waiting for {len(matched_vids)} vendors",
+                "Planner: Parsed RFQ objective & target constraints",
+                f"Comms Agent: Dispatched {len(matched_vids)} RFQ emails",
+                f"Event Engine: Opened barrier {barrier['rfq_batch_id']} waiting for {len(matched_vids)} vendors",
             ],
             pending_count=service.get_pending(session_id).count,
             citations=[],
             confidence=ConfidenceAssessment(
                 score=0.94,
-                rationale="RFQ emails & multi-vendor waiting barrier persisted in Supabase PostgreSQL.",
+                rationale="RFQ emails & multi-vendor waiting barrier persisted in PostgreSQL.",
                 missing_data=[],
                 requires_human_handoff=False,
             ),
@@ -1438,6 +1565,12 @@ def execute_unified_chat_job(
         use_llm=need_enhancer_llm,
         job_id=job_id,
         conversation_context=conv_ctx_txt,
+        has_conflicts=bool(disagreements),
+        multi_domain=bool(
+            is_multi_risk_or_ranking
+            or len(constraints.get("required_objectives") or []) >= 2
+            or len({s.get("target_name") for s in steps if s.get("step_kind") == "specialist"}) >= 2
+        ),
     )
     if disagreements and "disagree" not in answer_text.lower() and "conflict" not in answer_text.lower():
         answer_text += "\n\n**Conflict Detection & Resolution:**\n" + "\n".join(

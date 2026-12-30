@@ -12,7 +12,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
-from src.llm.client import BaseLLMClient, Tier
+from src.llm.client import BaseLLMClient
 from src.storage.daily_report_store import DailyReportStore
 from src.storage.ecosystem_store import EcosystemStore
 from src.utils.formatting import format_indian_date, format_inr
@@ -323,13 +323,17 @@ def build_daily_project_report_data(
                 "Preserve EVERY number, date, percentage, vendor code, and task ID exactly without inventing anything:\n\n"
                 + chat_summary_default
             )
-            refined = llm_client.call_text(
-                system_prompt="You are Amber, a senior construction procurement & project controls director. Be concise (95-135 words) and strictly faithful to provided figures.",
-                user_prompt=prompt,
-                tier=Tier.CHEAP,
-                job_id=f"daily-rpt-{rep_date}",
-                node_name="daily_report_chat_summary",
-            ).strip()
+            sum_kwargs: dict[str, Any] = {
+                "system_prompt": "You are Amber, a senior construction procurement & project controls director. Be concise (95-135 words) and strictly faithful to provided figures.",
+                "user_prompt": prompt,
+                "tier": "low",
+                "job_id": f"daily-rpt-{rep_date}",
+                "node_name": "daily_report_chat_summary",
+            }
+            if hasattr(llm_client, "route_for_tier"):
+                sum_kwargs["role"] = "short_summary"
+                sum_kwargs["max_output_tokens"] = 280
+            refined = llm_client.call_text(**sum_kwargs).strip()
             words = refined.split()
             if 60 <= len(words) <= 175 and str(overall_cum_pct) in refined:
                 chat_summary = refined

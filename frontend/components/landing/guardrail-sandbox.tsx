@@ -13,6 +13,7 @@ import {
   ShieldCheck,
   XCircle,
 } from "lucide-react";
+import { useApp } from "@/lib/app-context";
 import { cn } from "@/lib/utils";
 
 interface SandboxScenario {
@@ -138,6 +139,7 @@ const SCENARIOS: SandboxScenario[] = [
 export function GuardrailSandbox() {
   const [activeId, setActiveId] = useState<string>(SCENARIOS[0].id);
 
+  const { openChatOrAuth } = useApp();
   const scenario = SCENARIOS.find((s) => s.id === activeId) || SCENARIOS[0];
 
   return (
@@ -169,7 +171,11 @@ export function GuardrailSandbox() {
           </p>
         </div>
 
-        <Link href="/chat?new=1" className="btn-secondary shrink-0 self-start md:self-auto">
+        <Link
+          href="/chat?new=1"
+          onClick={(e) => openChatOrAuth(e, "/chat?new=1")}
+          className="btn-secondary shrink-0 self-start md:self-auto"
+        >
           <ShieldCheck className="h-4 w-4 text-gold-ink" />
           <span>Try live in workspace</span>
           <ArrowRight className="h-4 w-4" />

@@ -136,7 +136,7 @@ const CAPABILITIES = [
 ];
 
 export default function LandingPage() {
-  const { landingIntroDone } = useApp();
+  const { landingIntroDone, openChatOrAuth } = useApp();
   const [activeStepIdx, setActiveStepIdx] = useState(1);
   const currentStep = STEPS[activeStepIdx] || STEPS[0];
 
@@ -365,6 +365,7 @@ export default function LandingPage() {
                         </div>
                         <Link
                           href="/chat?new=1"
+                          onClick={(e) => openChatOrAuth(e, "/chat?new=1")}
                           className="inline-flex items-center gap-1 text-xs font-semibold text-navy hover:text-gold-ink"
                         >
                           <span>Try in workspace</span>
@@ -455,6 +456,7 @@ export default function LandingPage() {
 
                   <Link
                     href="/chat?new=1"
+                    onClick={(e) => openChatOrAuth(e, "/chat?new=1")}
                     className="inline-flex w-full sm:w-auto items-center justify-center gap-2 rounded-control border border-gold bg-transparent px-6 py-3 text-sm font-medium text-beige transition-all duration-150 hover:bg-gold/15 hover:scale-[1.02]"
                   >
                     <span>Chat with AI</span>

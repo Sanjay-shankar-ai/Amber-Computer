@@ -8,6 +8,7 @@ from typing import Any
 from langchain_core.messages import AIMessage
 
 from src.llm.client import StructuredOutputEscalationError
+from src.llm.routing import select_planning_decision
 from src.orchestrator.state import AgentState, OrchestratorDeps
 from src.schemas.planning import PlannerOutput, PlanStep, TaskGraph
 from src.storage.idempotency import make_idempotency_key
@@ -45,26 +46,27 @@ Synthesis (step_kind="synthesis", target_name="synthesize"):
 - synthesize(args={"focus": str})
 """.strip()
 
-PLANNER_SYSTEM_PROMPT = """You are the 1.1 Dynamic Planner ("The Brain") inside Amber Computer, a general-purpose construction & procurement AI employee for Project Alpha.
+PLANNER_SYSTEM_PROMPT = """You are the Dynamic Planner ("The Brain") inside Amber Computer, a construction project management & procurement AI advisor.
 
-Given any plain-English job, extracted QUERY_CONSTRAINTS, live workspace inventory, available 6 MCP specialists, and PostgreSQL state digest, produce a dynamic TaskGraph DAG.
+Given any plain-English business objective, extracted QUERY_CONSTRAINTS, live workspace inventory, available 6 MCP specialists, and PostgreSQL state digest, produce a dynamic TaskGraph DAG.
 
 CRITICAL RULES:
 1. NEVER invent files, vendors, model numbers, emails, or submittal IDs. Only reference paths/entities present in the workspace inventory, PostgreSQL, or prior verified outputs.
-2. Adaptively decide SINGLE-AGENT/DIRECT vs 1.2 MULTI-AGENT execution:
-   - Simple factual lookups, document checks, or single-domain questions -> use targeted read_tool(s) (`query_project_postgres`, `search_workspace_rag`, `read_excel`, `read_pdf`) or 1 specialist + `synthesize`.
-   - Complex multi-constraint jobs -> invoke ONLY the relevant specialists from the 6 MCP specialists:
+2. Identify the original business objective, requested outcomes, active constraints (budget, deadline, compliance, negations), independent parallel investigations, sequential dependencies, and whether any human approval is required.
+3. Adaptively select ONLY the relevant capabilities (never force all 6 specialists unnecessarily):
+   - Simple factual lookups or single-domain checks -> targeted read_tool(s) (`query_project_postgres`, `search_workspace_rag`, `read_excel`, `read_pdf`) or 1 specialist + `synthesize`.
+   - Multi-domain investigations, trade-off decisions, or recovery analyses -> combine independent parallel read/specialist steps with dependent cross-domain evaluation and a final `synthesize` step:
      * `bid-leveling-specialist` (`level_package_bids`) — commercial bid leveling & budget cap checks
      * `spec-compliance-checker` (`check_spec_compliance`) — technical spec vs submittal/bid compliance
-     * `schedule-risk-scorer` (`score_submittal_schedule_risk` / `score_package_delivery_risk`) — critical-path & milestone deadline risk
+     * `schedule-risk-scorer` (`score_submittal_schedule_risk` / `score_package_delivery_risk`) — critical-path, float & milestone deadline risk
      * `risk-assessment-agent` (`assess_project_risks`) — cascade delay exposure, price hikes, budget overrun risk
-     * `document-intelligence-agent` (`inspect_project_documents`) — missing docs, safety inspections, PDF/Excel/pgvector RAG
+     * `document-intelligence-agent` (`inspect_project_documents`) — missing docs, approvals, safety inspections, PDF/Excel/pgvector RAG
      * `vendor-comms-drafter` (`draft_vendor_followup`) — grounded follow-up/clarification drafts before `send_email`
-3. STRICT QUERY SCOPING: If QUERY_CONSTRAINTS specifies `delay_gt_days` (e.g. `7`), `budget_limit_inr`, or `deadline_date`, pass those exact constraints into tool/specialist inputs and ONLY chase/highlight items matching the user's filter!
-4. Before sending chase emails or issuing POs, read the inbox/log first and use `step_kind="side_effect"` (`send_email`, `update_submittal_log`, `place_order`) for anything irreversible so the Human Approval Gate intercepts it.
-5. Keep plans concise (2 to 9 steps). Ensure `depends_on` references valid earlier `step_id` values with no cycles.
-6. When REPLANNING (`plan_version > 0`): NEVER re-add side-effect actions whose idempotency keys are under ALREADY EXECUTED SIDE-EFFECTS.
-7. Every step MUST set `step_id` ("S1", "S2", ...), `step_kind`, `target_name`, and for `specialist` steps, `tool_name`.
+4. STRICT READ-ONLY VS EXECUTION SEPARATION: Analytical, advisory, comparison, or hypothetical questions (e.g., "how can we recover schedule without increasing budget?", "should we retain this vendor?") MUST use read/specialist/synthesis steps ONLY — NEVER add `side_effect` steps (`send_email`, `place_order`, `update_submittal_log`, `approve_payment_and_po`) unless the user explicitly commands execution.
+5. STRICT QUERY SCOPING: Pass extracted QUERY_CONSTRAINTS (`delay_gt_days`, `budget_limit_inr`, `deadline_date`, `package_id`) into tool/specialist inputs faithfully.
+6. Keep plans concise (2 to 9 steps). Ensure `depends_on` references valid earlier `step_id` values with no cycles. Independent read/specialist steps should omit unnecessary `depends_on` so the supervisor runs them in parallel.
+7. When REPLANNING (`plan_version > 0`): NEVER re-add side-effect actions whose idempotency keys are under ALREADY EXECUTED SIDE-EFFECTS, and focus new steps strictly on uncovered objectives or failed-step recovery.
+8. Every step MUST set `step_id` ("S1", "S2", ...), `step_kind`, `target_name`, and for `specialist` steps, `tool_name`.
 """
 
 
@@ -221,15 +223,25 @@ def make_planner_node(deps: OrchestratorDeps):
         )
 
         t0 = time.perf_counter()
+        plan_route = select_planning_decision(
+            objective=str(job.get("objective") or ""),
+            constraints=constraints,
+            replan_reason=replan_reason,
+            prior_step_count=prev_plan_version,
+        )
         try:
-            plan_out = deps.llm.call_structured(
-                schema=PlannerOutput,
-                system_prompt=PLANNER_SYSTEM_PROMPT,
-                user_prompt=user_prompt,
-                tier="strong",
-                job_id=job_id,
-                node_name="planner",
-            )
+            call_kwargs: dict[str, Any] = {
+                "schema": PlannerOutput,
+                "system_prompt": PLANNER_SYSTEM_PROMPT,
+                "user_prompt": user_prompt,
+                "tier": plan_route.tier,
+                "job_id": job_id,
+                "node_name": "planner",
+            }
+            if hasattr(deps.llm, "route_for_tier"):
+                call_kwargs["role"] = plan_route.role
+                call_kwargs["allow_escalation"] = True
+            plan_out = deps.llm.call_structured(**call_kwargs)
         except StructuredOutputEscalationError as exc:
             lat_ms = int((time.perf_counter() - t0) * 1000)
             deps.logger.log(
@@ -395,11 +407,16 @@ def make_planner_node(deps: OrchestratorDeps):
 
         steps = _validate_and_normalize_steps(job_id, plan_out.steps, deps, as_of_date)
 
-        # Strip unrequested side effects when objective is read-only analytics
-        obj_low_chk = str(job.get("objective") or "").lower()
-        explicit_action_requested = any(
+        # Strip unrequested side effects when objective is read-only analytics, hypothetical, or advisory
+        obj_low_chk = str(job.get("objective") or "").lower().strip()
+        is_analytical_question = (
+            "?" in obj_low_chk
+            or obj_low_chk.startswith(("how ", "why ", "what ", "which ", "should ", "can ", "could ", "would ", "compare ", "analyze ", "analyse ", "evaluate ", "assess ", "review ", "explain "))
+            or any(p in obj_low_chk for p in ("without increasing", "should we ", "whether to ", "what if ", "recovery strategy", "trade-off"))
+        )
+        explicit_action_requested = (not is_analytical_question) and any(
             k in obj_low_chk
-            for k in ("send ", "email ", "chase ", "follow up", "follow-up", "order ", "place_order", "approve ", "update ", "cancel ", "rfq")
+            for k in ("send ", "email ", "chase ", "follow up", "follow-up", "order ", "place_order", "approve ", "update ", "cancel ", "issue rfq", "send rfq")
         )
         if not explicit_action_requested and not replan_reason:
             steps = [s for s in steps if s.step_kind != "side_effect"] or steps

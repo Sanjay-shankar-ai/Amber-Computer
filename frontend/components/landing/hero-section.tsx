@@ -16,7 +16,7 @@ interface NetworkInformationLike {
 }
 
 export function HeroSection() {
-  const { setHeroCtaVisible, landingIntroDone, setLandingIntroDone } = useApp();
+  const { setHeroCtaVisible, landingIntroDone, setLandingIntroDone, openChatOrAuth } = useApp();
   const heroSectionRef = useRef<HTMLElement | null>(null);
   const heroCtaRef = useRef<HTMLAnchorElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -365,6 +365,7 @@ export function HeroSection() {
             <Link
               ref={heroCtaRef}
               href="/chat?new=1"
+              onClick={(e) => openChatOrAuth(e, "/chat?new=1")}
               data-testid="hero-chat-cta"
               tabIndex={landingIntroDone ? 0 : -1}
               className="btn-primary border border-gold/80 px-6 py-3 text-sm shadow-card hover:border-gold hover:scale-[1.02] active:scale-[0.99]"

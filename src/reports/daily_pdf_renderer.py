@@ -17,7 +17,7 @@ from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
-from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import Image, KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from src.utils.formatting import format_indian_date, format_inr
 
@@ -87,7 +87,7 @@ class _NumberedCanvas(canvas.Canvas):
         self.line(16 * mm, h - 14 * mm, w - 16 * mm, h - 14 * mm)
         self.setFont(_BOLD_FONT, 8.5)
         self.setFillColor(NAVY)
-        self.drawString(16 * mm, h - 11.5 * mm, f"AMBER INTELLIGENCE  |  {self._report_title}")
+        self.drawString(16 * mm, h - 11.5 * mm, f"AMBER COMPUTER  |  {self._report_title}")
         self.setFont(_MONO_FONT, 8)
         self.setFillColor(MUTED)
         self.drawRightString(w - 16 * mm, h - 11.5 * mm, f"Report Date: {self._rep_date}")
@@ -97,7 +97,7 @@ class _NumberedCanvas(canvas.Canvas):
         self.line(16 * mm, 13 * mm, w - 16 * mm, 13 * mm)
         self.setFont(_BODY_FONT, 7.5)
         self.setFillColor(MUTED)
-        self.drawString(16 * mm, 8.5 * mm, "Amber Procurement & Project Controls  ·  Synthetic Demo Data Anchored in Supabase")
+        self.drawString(16 * mm, 8.5 * mm, "Amber Computer  ·  Project Controls  ·  Source-Verified Report (Demonstration Dataset)")
         self.setFont(_MONO_FONT, 8)
         self.drawRightString(w - 16 * mm, 8.5 * mm, f"Page {page_num} of {page_count}")
         self.restoreState()
@@ -238,20 +238,42 @@ def render_daily_project_pdf(
     story.extend([t_kpi, Spacer(1, 3 * mm)])
 
     meta_rows = [
-        ["Project Timeline", f"Start: {format_indian_date(ov['start_date'])}  |  Target Finish: {format_indian_date(ov['planned_completion_date'])}  |  Status: {ov['current_status']}", "Task Counts", f"Total: {ov['total_tasks']} (Done: {ov['completed_tasks']}, Active: {ov['in_progress_tasks']}, Blocked: {ov['blocked_tasks']}, Pending: {ov['pending_tasks']})"],
-        ["Budget Snapshot", f"Allocated: {format_inr(ov['allocated_budget_inr'])}  |  Spent: {format_inr(ov['actual_expenditure_inr'])}  |  Remaining: {format_inr(ov['remaining_budget_inr'])}", "Methodology", Paragraph(ov["methodology_note"], s_small)],
-        ["Milestones Done", Paragraph(", ".join(ov["milestones_completed"]) or "None recorded", s_small), "Critical Risks", Paragraph("; ".join(ov["critical_risks"]) or "None flagged", s_small)],
+        [
+            Paragraph("<b>Project Timeline</b>", s_small),
+            Paragraph(
+                f"Start: {format_indian_date(ov['start_date'])}  |  Target Finish: {format_indian_date(ov['planned_completion_date'])}  |  Status: {ov['current_status']}",
+                s_small,
+            ),
+            Paragraph("<b>Task Counts</b>", s_small),
+            Paragraph(
+                f"Total: {ov['total_tasks']} (Done: {ov['completed_tasks']}, Active: {ov['in_progress_tasks']}, Blocked: {ov['blocked_tasks']}, Pending: {ov['pending_tasks']})",
+                s_small,
+            ),
+        ],
+        [
+            Paragraph("<b>Budget Snapshot</b>", s_small),
+            Paragraph(
+                f"Allocated: {format_inr(ov['allocated_budget_inr'])}  |  Spent: {format_inr(ov['actual_expenditure_inr'])}  |  Remaining: {format_inr(ov['remaining_budget_inr'])}",
+                s_small,
+            ),
+            Paragraph("<b>Methodology</b>", s_small),
+            Paragraph(ov["methodology_note"], s_small),
+        ],
+        [
+            Paragraph("<b>Milestones Done</b>", s_small),
+            Paragraph(", ".join(ov["milestones_completed"]) or "None recorded", s_small),
+            Paragraph("<b>Critical Risks</b>", s_small),
+            Paragraph("; ".join(ov["critical_risks"]) or "None flagged", s_small),
+        ],
     ]
     t_meta = Table(meta_rows, colWidths=[28 * mm, 61 * mm, 26 * mm, 63 * mm])
     t_meta.setStyle(TableStyle([
-        ("FONTNAME", (0, 0), (0, -1), _BOLD_FONT),
-        ("FONTNAME", (2, 0), (2, -1), _BOLD_FONT),
-        ("FONTNAME", (1, 0), (1, -1), _BODY_FONT),
-        ("FONTSIZE", (0, 0), (-1, -1), 7.8),
         ("BACKGROUND", (0, 0), (0, -1), PAPER),
         ("BACKGROUND", (2, 0), (2, -1), PAPER),
         ("GRID", (0, 0), (-1, -1), 0.4, SAND),
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 4),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
         ("TOPPADDING", (0, 0), (-1, -1), 4),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
     ]))
@@ -262,40 +284,59 @@ def render_daily_project_pdf(
         story.extend([Image(io.BytesIO(chart_png), width=176 * mm, height=53 * mm), Spacer(1, 2 * mm)])
 
     # 2. Yesterday's Executive Summary
-    story.append(Paragraph(f"2. {win['period_label']}'s Executive Summary ({format_indian_date(rep_date)})", s_sec))
-    story.append(Paragraph(data["executive_summary"], s_body))
+    story.append(
+        KeepTogether([
+            Paragraph(f"2. {win['period_label']}'s Executive Summary ({format_indian_date(rep_date)})", s_sec),
+            Paragraph(data["executive_summary"], s_body),
+        ])
+    )
 
     # 3. Planned vs Actual Work
     pva = data.get("planned_vs_actual") or []
-    story.append(Paragraph("3. Yesterday's Planned vs. Actual Work", s_sec))
     if pva:
         pva_rows: list[list[Any]] = [["Task", "Team", "Plan / Actual", "Status", "Variance / Evidence"]]
         for w in pva:
             pva_rows.append([
                 Paragraph(f"<b>{w['task_id']}</b>: {w['task_name']}", s_small),
                 Paragraph(f"{w['department']}<br/>({w['responsible_team']})", s_small),
-                f"{w['planned_qty']:g} / {w['actual_qty']:g} {w['unit']}",
+                Paragraph(f"{w['planned_qty']:g} / {w['actual_qty']:g} {w['unit']}", s_small),
                 Paragraph(w["completion_status"].replace("_", " "), s_small),
                 Paragraph((w.get("variance_reason") or "Executed cleanly") + f"<br/><font color='#64748B'>[{w['evidence_ref']}]</font>", s_small),
             ])
+        story.append(Paragraph("3. Yesterday's Planned vs. Actual Work", s_sec))
         story.append(_tbl(pva_rows, [45 * mm, 33 * mm, 24 * mm, 27 * mm, 49 * mm]))
     else:
-        story.append(Paragraph(f"No scheduled task execution logs were recorded for {format_indian_date(rep_date)} ({data['workday_type']}).", s_body))
+        story.append(
+            KeepTogether([
+                Paragraph("3. Yesterday's Planned vs. Actual Work", s_sec),
+                Paragraph(f"No scheduled task execution logs were recorded for {format_indian_date(rep_date)} ({data['workday_type']}).", s_body),
+            ])
+        )
 
     # 4. Yesterday's Work Progress & Department Contribution
     depts = data.get("department_progress") or []
     if depts:
-        story.append(Paragraph("4. Yesterday's Work Progress by Department", s_sec))
-        d_rows = [["Department", "Tasks Executed", "On/Ahead Plan", "Delayed/Blocked", "Planned Qty", "Actual Qty"]]
+        d_rows: list[list[Any]] = [["Department", "Tasks Executed", "On/Ahead Plan", "Delayed/Blocked", "Planned Qty", "Actual Qty"]]
         for d in depts:
-            d_rows.append([d["department"], str(d["tasks"]), str(d["completed_or_ahead"]), str(d["issues"]), f"{d['planned_qty']:g}", f"{d['actual_qty']:g}"])
-        story.append(_tbl(d_rows, [56 * mm, 24 * mm, 25 * mm, 27 * mm, 23 * mm, 23 * mm]))
+            d_rows.append([
+                Paragraph(str(d["department"]), s_small),
+                str(d["tasks"]),
+                str(d["completed_or_ahead"]),
+                str(d["issues"]),
+                f"{d['planned_qty']:g}",
+                f"{d['actual_qty']:g}",
+            ])
+        story.append(
+            KeepTogether([
+                Paragraph("4. Yesterday's Work Progress by Department", s_sec),
+                _tbl(d_rows, [56 * mm, 24 * mm, 25 * mm, 27 * mm, 23 * mm, 23 * mm]),
+            ])
+        )
 
     # 5. Material, Procurement & Vendor Developments
     proc = data.get("procurement_activities") or {}
     has_proc = any(proc.get(k) for k in ("purchase_orders_created", "shipments_activity", "quality_inspections", "vendor_communications"))
     if has_proc or pva:
-        story.append(Paragraph("5. Yesterday's Material, Procurement & Vendor Developments", s_sec))
         proc_notes: list[str] = []
         mat_consumed = [f"{w['material_id']} ({w['material_consumed_qty']:g} {w['unit']} on {w['task_id']})" for w in pva if w.get("material_id")]
         if mat_consumed:
@@ -308,23 +349,28 @@ def render_daily_project_pdf(
             proc_notes.append(f"<b>Quality Inspections Recorded:</b> {len(proc['quality_inspections'])} inspection(s)")
         if proc.get("vendor_communications"):
             proc_notes.append(f"<b>Vendor Communications Received:</b> {len(proc['vendor_communications'])} thread(s)")
-        for note in proc_notes:
-            story.append(Paragraph(note, s_small))
+        if proc_notes:
+            story.append(
+                KeepTogether([
+                    Paragraph("5. Yesterday's Material, Procurement & Vendor Developments", s_sec),
+                    *[Paragraph(note, s_small) for note in proc_notes],
+                ])
+            )
 
     # 6. Financial Activities
     fin = data.get("financials") or {}
     if fin.get("has_financial_records"):
-        story.append(Paragraph("6. Yesterday's Financial Activities (Expenditures vs. Commitments vs. Payments)", s_sec))
         fin_rows: list[list[Any]] = [["Category", "Reference", "Planned", "Actual / Amount", "Classification & Description"]]
         for tx in fin["transactions"]:
             kind = "Commitment (PO)" if tx["is_commitment"] else ("Cash Payment" if tx["is_payment"] else "Incurred Expense")
             fin_rows.append([
-                tx["category"],
-                tx["reference_id"],
+                Paragraph(str(tx["category"]), s_small),
+                Paragraph(str(tx["reference_id"]), s_small),
                 format_inr(tx["planned_amount_inr"]),
                 format_inr(tx["actual_amount_inr"]),
                 Paragraph(f"<b>{kind}:</b> {tx['description']}", s_small),
             ])
+        story.append(Paragraph("6. Yesterday's Financial Activities (Expenditures vs. Commitments vs. Payments)", s_sec))
         story.append(_tbl(fin_rows, [26 * mm, 28 * mm, 24 * mm, 26 * mm, 74 * mm]))
         story.append(Spacer(1, 2 * mm))
         story.append(Paragraph(
@@ -335,16 +381,16 @@ def render_daily_project_pdf(
 
     # 7. Workforce Activities
     wf = data.get("workforce") or {}
-    story.append(Paragraph("7. Yesterday's Workforce & Resource Summary", s_sec))
     if wf.get("recorded"):
-        story.append(Paragraph(
+        wf_para = Paragraph(
             f"Planned Workforce: <b>{wf['planned_total']}</b>  |  Actual Attendance: <b>{wf['actual_total']}</b> "
             f"(<b>{wf['attendance_pct']}%</b>)  |  Resource Shortfall: <b>{wf['shortfall']} personnel</b> "
             "(primarily Electrical crew standby/reallocation caused by delayed switchgear & ATS hardware).",
             s_body,
-        ))
+        )
     else:
-        story.append(Paragraph("No workforce attendance records were logged for this date.", s_body))
+        wf_para = Paragraph("No workforce attendance records were logged for this date.", s_body)
+    story.append(KeepTogether([Paragraph("7. Yesterday's Workforce & Resource Summary", s_sec), wf_para]))
 
     # 8. Issues & Root Cause Analysis
     issues = data.get("issues") or []
@@ -356,32 +402,49 @@ def render_daily_project_pdf(
                 Paragraph(f"<b>{i['issue_id']} ({i['severity']})</b><br/>{i['title']}", s_small),
                 Paragraph(f"<b>{i['root_cause_status']}:</b> {i['root_cause_detail']}<br/><font color='#64748B'>Ref: {i['evidence_ref']}</font>", s_small),
                 Paragraph(f"{i['business_impact']} (+{i['schedule_impact_days']}d, Est. {format_inr(i['estimated_cost_inr'])})", s_small),
-                i["resolution_status"],
+                Paragraph(str(i["resolution_status"]), s_small),
             ])
         story.append(_tbl(iss_rows, [45 * mm, 57 * mm, 54 * mm, 22 * mm]))
 
-    # 9. Recommended Next Actions Based on Yesterday's Findings
+    # 9. Recommended Next Actions & Pending Approvals Based on Yesterday's Findings
     recs = data.get("recommendations") or []
-    story.append(Paragraph("9. Recommended Next Actions Based on Yesterday's Findings", s_sec))
-    rec_rows: list[list[Any]] = [["Priority", "Recommended Forward Action", "Expected Benefit & Est. Cost", "Owner & Authorization"]]
-    for r in recs:
-        rec_rows.append([
-            r["priority"],
-            Paragraph(f"{r['recommended_action']}<br/><font color='#64748B'>Why: {r['reason']}</font>", s_small),
-            Paragraph(f"{r['expected_benefit']} (Est: {format_inr(r['estimated_cost_inr'])})", s_small),
-            Paragraph(f"{r['owner']}<br/>{r['approval_required']}", s_small),
-        ])
-    story.append(_tbl(rec_rows, [18 * mm, 68 * mm, 44 * mm, 48 * mm]))
+    story.append(Paragraph("9. Recommended Next Actions & Pending Approvals", s_sec))
+    if recs:
+        rec_rows: list[list[Any]] = [["Priority", "Recommended Forward Action", "Expected Benefit & Est. Cost", "Owner & Authorization"]]
+        for r in recs:
+            rec_rows.append([
+                Paragraph(f"<b>{r['priority']}</b>", s_small),
+                Paragraph(f"{r['recommended_action']}<br/><font color='#64748B'>Why: {r['reason']}</font>", s_small),
+                Paragraph(f"{r['expected_benefit']} (Est: {format_inr(r['estimated_cost_inr'])})", s_small),
+                Paragraph(f"{r['owner']}<br/>{r['approval_required']}", s_small),
+            ])
+        story.append(_tbl(rec_rows, [18 * mm, 68 * mm, 44 * mm, 48 * mm]))
+    else:
+        story.append(Paragraph("No escalated follow-up actions were flagged from yesterday's verified logs.", s_body))
+    pending_ap = data.get("pending_approvals") or []
+    if pending_ap:
+        ap_summary = "; ".join(
+            f"{a.get('approval_id') or 'Pending'}: {a.get('title') or a.get('summary') or 'Awaiting review'}"
+            for a in pending_ap[:5]
+            if isinstance(a, dict)
+        )
+        if ap_summary:
+            story.append(Spacer(1, 2 * mm))
+            story.append(Paragraph(f"<b>Pending Human Approvals:</b> {ap_summary}", s_small))
 
     # 10. Data Sources & Limitations
-    story.append(Paragraph("10. Data Sources, Boundary Audit & Reporting Limitations", s_sec))
-    story.append(Paragraph(
-        f"Strict Timezone Boundary: All daily execution, financial, and issue metrics were filtered strictly to "
-        f"<b>{win['reporting_date']}</b> in <b>{win['timezone']}</b> (UTC window {win['start_utc_iso']} to {win['end_utc_iso']}). "
-        f"Activities from today ({win['today_local_date']}) and earlier dates were excluded from yesterday's totals.<br/>"
-        f"Verified Tables: {', '.join(data['data_sources'])}.",
-        s_mono,
-    ))
+    story.append(
+        KeepTogether([
+            Paragraph("10. Data Sources, Boundary Audit & Reporting Limitations", s_sec),
+            Paragraph(
+                f"Strict Timezone Boundary: All daily execution, financial, and issue metrics were filtered strictly to "
+                f"<b>{win['reporting_date']}</b> in <b>{win['timezone']}</b> (UTC window {win['start_utc_iso']} to {win['end_utc_iso']}). "
+                f"Activities from today ({win['today_local_date']}) and earlier dates were excluded from yesterday's totals.<br/>"
+                f"Verified Tables: {', '.join(data['data_sources'])}.",
+                s_mono,
+            ),
+        ])
+    )
 
     def _canvas_factory(*c_args: Any, **c_kwargs: Any) -> _NumberedCanvas:
         return _NumberedCanvas(*c_args, report_title=ov["project_id"], rep_date=format_indian_date(rep_date), **c_kwargs)

@@ -40,7 +40,7 @@ class LLMCallTelemetry(BaseModel):
     node_name: str
     provider: str
     model_name: str
-    tier: Literal["strong", "cheap"]
+    tier: Literal["deterministic", "low", "medium", "high", "strong", "cheap"]
     prompt_tokens: int = 0
     completion_tokens: int = 0
     latency_ms: int = 0
